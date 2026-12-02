@@ -219,9 +219,9 @@ async fn auth_doc(
         return Err(Error::BadRequest);
     }
 
-    let valid_time_seconds = body.valid_for_seconds.unwrap_or(DEFAULT_EXPIRATION_SECONDS);
-    let expiration_time =
-        ExpirationTimeEpochMillis(get_time_millis_since_epoch() + valid_time_seconds * 1000);
+    let expiration_time = ExpirationTimeEpochMillis(
+        get_time_millis_since_epoch() + DEFAULT_EXPIRATION_SECONDS * 1000,
+    );
 
     let token = ctx
         .data
@@ -275,7 +275,6 @@ async fn auth_doc(
         authorization: body.authorization,
         doc_id: doc_id.to_string(),
         token,
-        ws_encrypted: false,
     })
 }
 

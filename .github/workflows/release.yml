@@ -14,32 +14,29 @@ name: Build Rust binary and create release
 #       - ".github/workflows/release.yml"
 on: workflow_dispatch
 
+permissions:
+  contents: read
+
 jobs:
   build-macos-arm64:
     runs-on: macos-latest
     steps:
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
 
     - name: Install latest rust toolchain
-      uses: actions-rs/toolchain@v1
-      with:
-        toolchain: beta
-        target: aarch64-apple-darwin
-        default: true
-        override: true
+      run: rustup toolchain install beta --target aarch64-apple-darwin && rustup default beta
 
     - name: Build for MacOS
-      uses: actions-rs/cargo@v1
-      with:
-        command: build
-        args: --manifest-path=crates/Cargo.toml --target aarch64-apple-darwin --release
+      run: cargo build --manifest-path=crates/Cargo.toml --target aarch64-apple-darwin --release
 
     - name: strip binary
       run: strip ./crates/target/aarch64-apple-darwin/release/y-sweet
 
     - name: Upload artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: macos-binary-arm64
         path: ./crates/target/aarch64-apple-darwin/release/y-sweet
@@ -48,24 +45,18 @@ jobs:
     runs-on: macos-latest
     steps:
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
 
     - name: Install latest rust toolchain
-      uses: actions-rs/toolchain@v1
-      with:
-        toolchain: beta
-        target: x86_64-apple-darwin
-        default: true
-        override: true
+      run: rustup toolchain install beta --target x86_64-apple-darwin && rustup default beta
 
     - name: Build for MacOS
-      uses: actions-rs/cargo@v1
-      with:
-        command: build
-        args: --release --manifest-path=crates/Cargo.toml --target x86_64-apple-darwin
+      run: cargo build --release --manifest-path=crates/Cargo.toml --target x86_64-apple-darwin
 
     - name: Upload artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: macos-binary-x64
         path: ./crates/target/x86_64-apple-darwin/release/y-sweet 
@@ -74,26 +65,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v2
+      uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2.8.0
+      with:
+        persist-credentials: false
       
     - name: Setup Rust
-      uses: actions-rs/toolchain@v1
-      with:
-        toolchain: stable
-        target: x86_64-unknown-linux-musl
-        override: true
+      run: rustup toolchain install stable --target x86_64-unknown-linux-musl && rustup default stable
         
     - name: Install musl-tools 
       run: sudo apt-get install -y musl-tools
 
     - name: Build for Linux
-      uses: actions-rs/cargo@v1
-      with:
-        command: build
-        args: --release --target x86_64-unknown-linux-musl --manifest-path=crates/Cargo.toml
+      run: cargo build --release --target x86_64-unknown-linux-musl --manifest-path=crates/Cargo.toml
         
     - name: Upload artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: linux-binary
         path: ./crates/target/x86_64-unknown-linux-musl/release/y-sweet 
@@ -102,14 +88,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v2
+      uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2.8.0
+      with:
+        persist-credentials: false
       
     - name: Setup Rust
-      uses: actions-rs/toolchain@v1
-      with:
-        toolchain: stable
-        target: aarch64-unknown-linux-musl
-        override: true
+      run: rustup toolchain install stable --target aarch64-unknown-linux-musl && rustup default stable
         
     - name: Install musl-tools 
       run: sudo apt-get install -y musl-tools
@@ -117,16 +101,13 @@ jobs:
     - run: sudo apt-get install gcc-aarch64-linux-gnu
 
     - name: Build for Linux
-      uses: actions-rs/cargo@v1
       env:
         CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         CC: aarch64-linux-gnu-gcc
-      with:
-        command: build
-        args: --release --target aarch64-unknown-linux-musl --manifest-path=crates/Cargo.toml
+      run: cargo build --release --target aarch64-unknown-linux-musl --manifest-path=crates/Cargo.toml
         
     - name: Upload artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: linux-binary-arm64
         path: ./crates/target/aarch64-unknown-linux-musl/release/y-sweet 
@@ -135,29 +116,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v2 
+      uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2.8.0 
+      with:
+        persist-credentials: false
 
     - name: Setup Rust
-      uses: actions-rs/toolchain@v1
-      with:
-        toolchain: stable
-        target: x86_64-pc-windows-gnu
-        override: true
+      run: rustup toolchain install stable --target x86_64-pc-windows-gnu && rustup default stable
         
     - name: Install mingw
       run: sudo apt-get install -y gcc-mingw-w64
 
     - name: Build for Windows
-      uses: actions-rs/cargo@v1
-      with:
-        command: build
-        args: --release --target x86_64-pc-windows-gnu --manifest-path=crates/Cargo.toml
+      run: cargo build --release --target x86_64-pc-windows-gnu --manifest-path=crates/Cargo.toml
 
     - name: ls
       run: ls ./crates/target/x86_64-pc-windows-gnu/release
       
     - name: Upload artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: windows-binary
         path: ./crates/target/x86_64-pc-windows-gnu/release/y-sweet.exe
@@ -165,10 +141,12 @@ jobs:
   release:
     needs: [build-linux, build-macos-arm64, build-macos-x64, build-windows, build-linux-arm64]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     if: github.event_name != 'pull_request'
     steps:
     - name: Download artifacts
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
     - name: Compress binary
       run: >
         gzip -9 --keep --force 
@@ -187,13 +165,13 @@ jobs:
         mv macos-binary-arm64/y-sweet.gz y-sweet-macos-arm64.gz &&
         mv linux-binary-arm64/y-sweet.gz y-sweet-linux-arm64.gz
     - name: Release
-      uses: softprops/action-gh-release@v1
-      with:
-        name: ${{ github.event.inputs.version }}
-        draft: true
-        files: |
-            y-sweet-win-x64.exe.gz
-            y-sweet-linux-x64.gz
-            y-sweet-macos-x64.gz
-            y-sweet-macos-arm64.gz
-            y-sweet-linux-arm64.gz
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ github.event.inputs.version }}
+      run: >
+        gh release create "${VERSION:-$GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --draft --title "${VERSION:-$GITHUB_REF_NAME}"
+        y-sweet-win-x64.exe.gz
+        y-sweet-linux-x64.gz
+        y-sweet-macos-x64.gz
+        y-sweet-macos-arm64.gz
+        y-sweet-linux-arm64.gz

@@ -27,21 +27,21 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Settings for GCS-backed stores.
 #[derive(clap::Args)]
 struct GcsArgs {
-    /// Encrypt each doc here (`enc-v: 3`) with a per-doc key the backend relays sealed to
-    /// Y_SWEET_WS_GRANT_PRIVATE_KEY; docs GCS still holds under a CSEK stay readable. Requires
-    /// Y_SWEET_BACKEND_URL, Y_SWEET_SERVER_TOKEN and Y_SWEET_WS_GRANT_PRIVATE_KEY.
-    #[clap(long, default_value = "false", env = "Y_SWEET_STORE_ENCRYPTION")]
+    /// Encrypt each doc here (`enc-v: 3`) with a per-doc key the backend pushes (header
+    /// `x-ysweet-doc-key`) sealed to Y_SWEET_WS_GRANT_PRIVATE_KEY; docs GCS still holds under a
+    /// CSEK stay readable. Requires Y_SWEET_WS_GRANT_PRIVATE_KEY.
+    #[clap(
+        long,
+        action = clap::ArgAction::Set,
+        default_value = "false",
+        env = "Y_SWEET_STORE_ENCRYPTION"
+    )]
     store_encryption: bool,
 }
 
 impl GcsArgs {
-    fn options(
-        &self,
-        backend_url: Option<&str>,
-        server_token: Option<&str>,
-        grant_key: Option<&str>,
-    ) -> Result<GcsOptions> {
-        gcs_options(self.store_encryption, backend_url, server_token, grant_key)
+    fn options(&self, grant_key: Option<&str>) -> Result<GcsOptions> {
+        gcs_options(self.store_encryption, grant_key)
     }
 }
 
@@ -120,7 +120,7 @@ enum ServSubcommand {
         otel_push_interval_secs: u64,
 
         /// Base64 PKCS#8 RSA private key (`gen-ws-key`); the encryption service has the public half.
-        /// When set, every browser socket must use a ticket carrying a socket key encrypted to it.
+        /// Opens the per-doc keys for Y_SWEET_STORE_ENCRYPTION.
         #[clap(long, env = "Y_SWEET_WS_GRANT_PRIVATE_KEY", hide_env_values = true)]
         ws_grant_key: Option<String>,
 
@@ -141,7 +141,7 @@ enum ServSubcommand {
         json: bool,
     },
 
-    /// Print a new socket grant key pair: the private key for Y_SWEET_WS_GRANT_PRIVATE_KEY, the
+    /// Print a new grant key pair: the private key for Y_SWEET_WS_GRANT_PRIVATE_KEY, the
     /// public key for the encryption service.
     GenWsKey,
 
@@ -154,12 +154,6 @@ enum ServSubcommand {
 
         /// The ID of the document to write.
         doc_id: String,
-
-        #[clap(long, env = "Y_SWEET_BACKEND_URL")]
-        backend_url: Option<String>,
-
-        #[clap(long, env = "Y_SWEET_SERVER_TOKEN")]
-        server_token: Option<String>,
 
         #[clap(flatten)]
         gcs: GcsArgs,
@@ -191,13 +185,6 @@ enum ServSubcommand {
 
         #[clap(long, default_value = "30", env = "Y_SWEET_OTEL_PUSH_INTERVAL")]
         otel_push_interval_secs: u64,
-
-        /// Only used to fetch storage keys when Y_SWEET_STORE_ENCRYPTION is on.
-        #[clap(long, env = "Y_SWEET_BACKEND_URL")]
-        backend_url: Option<String>,
-
-        #[clap(long, env = "Y_SWEET_SERVER_TOKEN")]
-        server_token: Option<String>,
 
         #[clap(flatten)]
         gcs: GcsArgs,
@@ -356,29 +343,11 @@ async fn main() -> Result<()> {
                 ws_grant_key_file,
             )?
             .filter(|k| !k.is_empty());
-            let ws_grant_key = ws_grant_key_b64
-                .as_deref()
-                .map(y_sweet::ws_crypto::WsGrantKey::from_base64)
-                .transpose()
-                .context("Invalid Y_SWEET_WS_GRANT_PRIVATE_KEY")?;
-            let gcs = gcs.options(
-                backend_url.as_deref(),
-                server_token.as_deref(),
-                ws_grant_key_b64.as_deref(),
-            )?;
+            let gcs = gcs.options(ws_grant_key_b64.as_deref())?;
             let meter_provider = y_sweet::otel::init_meter_provider(
                 otel_endpoint.as_deref(),
                 otel_service_name,
                 std::time::Duration::from_secs(*otel_push_interval_secs),
-            );
-            if ws_grant_key.is_some() && auth.is_none() {
-                anyhow::bail!(
-                    "Y_SWEET_WS_GRANT_PRIVATE_KEY needs Y_SWEET_AUTH: sockets need tickets"
-                );
-            }
-            tracing::info!(
-                "WebSocket frame encryption: {}",
-                if ws_grant_key.is_some() { "on" } else { "off" }
             );
             let auth = if let Some(auth) = auth {
                 Some(Authenticator::new(auth)?)
@@ -429,8 +398,7 @@ async fn main() -> Result<()> {
                 *validate_retry_attempts,
                 std::time::Duration::from_millis(*validate_retry_delay_ms),
             )
-            .await?
-            .with_ws_encryption(ws_grant_key);
+            .await?;
 
             let prod = *prod;
             let handle = tokio::spawn(async move {
@@ -467,7 +435,7 @@ async fn main() -> Result<()> {
             }
         }
         ServSubcommand::GenWsKey => {
-            let (private_key, public_key) = y_sweet::ws_crypto::WsGrantKey::generate()?;
+            let (private_key, public_key) = y_sweet::stores::doc_keys::DocGrantKey::generate()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(
@@ -475,16 +443,8 @@ async fn main() -> Result<()> {
                 )?
             );
         }
-        ServSubcommand::ConvertFromUpdate {
-            store,
-            doc_id,
-            backend_url,
-            server_token,
-            gcs,
-        } => {
-            let kms = load_kms_secrets().await?;
-            let server_token = &resolve_secret(&kms, "Y_SWEET_SERVER_TOKEN", server_token, &None)?;
-            let gcs = gcs.options(backend_url.as_deref(), server_token.as_deref(), None)?;
+        ServSubcommand::ConvertFromUpdate { store, doc_id, gcs } => {
+            let gcs = gcs.options(None)?;
             let store = get_store_from_opts(store, gcs).await?;
             store.init().await?;
 
@@ -506,13 +466,9 @@ async fn main() -> Result<()> {
             otel_endpoint,
             otel_service_name,
             otel_push_interval_secs,
-            backend_url,
-            server_token,
             gcs,
         } => {
-            let kms = load_kms_secrets().await?;
-            let server_token = &resolve_secret(&kms, "Y_SWEET_SERVER_TOKEN", server_token, &None)?;
-            let gcs = gcs.options(backend_url.as_deref(), server_token.as_deref(), None)?;
+            let gcs = gcs.options(None)?;
             let meter_provider = y_sweet::otel::init_meter_provider(
                 otel_endpoint.as_deref(),
                 otel_service_name,

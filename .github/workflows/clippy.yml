@@ -6,6 +6,9 @@
 on: workflow_dispatch
 
 name: Clippy check
+permissions:
+  contents: read
+
 jobs:
   check-rust-clippy:
     runs-on: ubuntu-latest
@@ -14,10 +17,9 @@ jobs:
         working-directory: ./crates
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install latest rust toolchain
         run: rustup update && rustup component add clippy && rustup target add wasm32-unknown-unknown
-      - uses: actions-rs/clippy-check@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          args: --all-features --manifest-path=crates/Cargo.toml
+      - run: cargo clippy --all-features

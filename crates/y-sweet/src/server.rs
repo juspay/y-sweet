@@ -1,11 +1,11 @@
 use crate::metrics::Metrics;
-use crate::ws_crypto::{self, FrameCipher, Grant, WsGrantKey};
+use crate::stores::storage_keys::{SealedDocKey, DOC_KEY_HEADER};
 use anyhow::{anyhow, Result};
 use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket},
-        DefaultBodyLimit, Extension, Path, Query, Request, State, WebSocketUpgrade,
+        DefaultBodyLimit, Extension, Path, Request, State, WebSocketUpgrade,
     },
     http::{
         header::{HeaderMap, HeaderName},
@@ -40,10 +40,10 @@ use y_sweet_core::{
         validate_doc_name, AuthDocRequest, Authorization, ClientToken, DocCreationRequest,
         NewDocResponse,
     },
-    auth::{Authenticator, ExpirationTimeEpochMillis, DEFAULT_EXPIRATION_SECONDS},
+    auth::Authenticator,
     doc_connection::DocConnection,
     doc_sync::DocWithSyncKv,
-    store::Store,
+    store::{Store, StoreError},
     sync::awareness::Awareness,
     sync_kv::SyncKv,
 };
@@ -74,10 +74,8 @@ const TICKET_PREFIX: &str = "tkt~";
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const TICKET_MAX_CAPACITY: u64 = 100_000;
 
-// Covers a grant's whole life: it expires 30 s after the encryption service mints it.
-// In memory, so it holds for one replica only.
-const GRANT_MEMORY: Duration = Duration::from_secs(60);
-const GRANT_LIFETIME_MS: u64 = 30_000;
+// Outlives every ticket issued before the revoke. In memory, so it holds for one replica only.
+const REVOKE_MEMORY: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct Ticket {
@@ -86,16 +84,12 @@ struct Ticket {
     authorization: Authorization,
     // moka's `remove` still returns entries past their TTL until they are evicted.
     expires_at: std::time::Instant,
-    grant: Option<Grant>,
+    sid: Option<String>,
 }
 
+/// `(authorization, user_id, sid, ticket issued at)`
 #[derive(Clone)]
-struct VerifiedIdentity(Authorization, Option<String>, Option<Grant>);
-
-enum SocketCrypto {
-    Plain,
-    Encrypted(Grant),
-}
+struct VerifiedIdentity(Authorization, Option<String>, Option<String>, Option<std::time::Instant>);
 
 fn current_time_epoch_millis() -> u64 {
     let now = std::time::SystemTime::now();
@@ -164,14 +158,12 @@ pub struct Server {
     validate_retry_attempts: u32,
     validate_retry_delay: Duration,
     tickets: Cache<String, Ticket>,
-    ws_grant_key: Option<WsGrantKey>,
-    /// SHA-256 of every wsKey turned into a ticket, so one socket key never serves two sockets.
-    seen_grants: Cache<[u8; 32], ()>,
     revoked_sids: Cache<String, ()>,
-    sessions: DashMap<String, Vec<(u64, CancellationToken)>>,
+    /// When each doc's sessions were last closed.
+    closed_docs: Cache<String, std::time::Instant>,
+    /// Every open socket: `conn_id -> (sid, doc_id, cancel)`.
+    conns: DashMap<u64, (Option<String>, String, CancellationToken)>,
     next_conn_id: std::sync::atomic::AtomicU64,
-    /// Grants minted before this were not in `seen_grants`, so they may already be used.
-    started_ms: u64,
 }
 
 impl Server {
@@ -232,83 +224,45 @@ impl Server {
                 .max_capacity(TICKET_MAX_CAPACITY)
                 .eviction_policy(EvictionPolicy::lru())
                 .build(),
-            ws_grant_key: None,
-            seen_grants: Cache::builder()
-                .time_to_live(GRANT_MEMORY)
-                .eviction_policy(EvictionPolicy::lru())
-                .build(),
             revoked_sids: Cache::builder()
-                .time_to_live(GRANT_MEMORY)
+                .time_to_live(REVOKE_MEMORY)
                 .eviction_policy(EvictionPolicy::lru())
                 .build(),
-            sessions: DashMap::new(),
+            closed_docs: Cache::builder()
+                .time_to_live(REVOKE_MEMORY)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
+            conns: DashMap::new(),
             next_conn_id: Default::default(),
-            started_ms: current_time_epoch_millis(),
         })
     }
 
-    /// With a key, every socket must use a ticket that carries a socket key.
-    pub fn with_ws_encryption(mut self, ws_grant_key: Option<WsGrantKey>) -> Self {
-        self.ws_grant_key = ws_grant_key;
-        self
+    /// Without `Y_SWEET_AUTH` no token is a server token.
+    fn is_server_token(&self, token: &str) -> bool {
+        self.authenticator.as_ref().is_some_and(|auth| {
+            auth.verify_server_token(token, current_time_epoch_millis())
+                .is_ok()
+        })
     }
 
-    fn socket_crypto(&self, grant: Option<Grant>) -> Result<SocketCrypto, AppError> {
-        if self.ws_grant_key.is_none() {
-            return Ok(SocketCrypto::Plain);
-        }
-        match grant {
-            Some(g) if !self.revoked_sids.contains_key(&g.sid) => Ok(SocketCrypto::Encrypted(g)),
-            Some(_) => Err(AppError(
-                StatusCode::UNAUTHORIZED,
-                anyhow!("Session revoked"),
-            )),
-            None => Err(AppError(
-                StatusCode::UNAUTHORIZED,
-                anyhow!("WebSocket encryption requires a ticket with a socket key"),
-            )),
-        }
-    }
-
-    /// Checks a wrapped socket key from the backend and marks it used.
-    async fn accept_grant(
-        &self,
-        key: &WsGrantKey,
-        w: &str,
-        doc_id: &str,
-    ) -> Result<Grant, AppError> {
-        let bad = |e: anyhow::Error| AppError(StatusCode::BAD_REQUEST, e);
-        let grant = key.unwrap_grant(w).map_err(bad)?;
-        if grant.doc != doc_id {
-            return Err(bad(anyhow!("wsKey is for another doc")));
-        }
-        if grant.exp <= current_time_epoch_millis() {
-            return Err(bad(anyhow!("wsKey expired")));
-        }
-        if grant.exp.saturating_sub(GRANT_LIFETIME_MS) < self.started_ms {
-            return Err(bad(anyhow!("wsKey minted before this server started")));
-        }
-        if self.revoked_sids.contains_key(&grant.sid) {
-            return Err(AppError(
-                StatusCode::UNAUTHORIZED,
-                anyhow!("Session revoked"),
-            ));
-        }
-        let hash: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, w.as_bytes())
-            .as_ref()
-            .try_into()
-            .expect("SHA-256 is 32 bytes");
-        if !self.seen_grants.entry(hash).or_insert(()).await.is_fresh() {
-            return Err(bad(anyhow!("wsKey already used")));
-        }
-        Ok(grant)
-    }
-
-    async fn close_sessions(&self, sids: &[String]) {
+    async fn close_sessions(&self, sids: &[String], doc_ids: &[String]) {
         for sid in sids {
             self.revoked_sids.insert(sid.clone(), ()).await;
-            if let Some((_, conns)) = self.sessions.remove(sid) {
-                conns.iter().for_each(|(_, cancel)| cancel.cancel());
+        }
+        let now = std::time::Instant::now();
+        for doc_id in doc_ids {
+            self.closed_docs.insert(doc_id.clone(), now).await;
+        }
+        // A ticket fetched before a migration must not open a socket after it.
+        for (ticket, t) in self.tickets.iter() {
+            if doc_ids.contains(&t.doc_id) {
+                self.tickets.invalidate(ticket.as_str()).await;
+            }
+        }
+        for conn in self.conns.iter() {
+            let (sid, doc_id, cancel) = conn.value();
+            if sid.as_ref().is_some_and(|s| sids.contains(s)) || doc_ids.contains(doc_id) {
+                cancel.cancel();
             }
         }
     }
@@ -421,6 +375,7 @@ impl Server {
     }
 
     pub async fn load_doc(&self, doc_id: &str) -> Result<()> {
+        let loaded_at = std::time::Instant::now();
         let (send, recv) = channel(1024);
 
         let dwskv = DocWithSyncKv::new(
@@ -438,6 +393,9 @@ impl Server {
             .persist()
             .await
             .map_err(|e| anyhow!("Error persisting: {:?}", e))?;
+        if let Some(store) = &self.store {
+            store.claim_doc_key(doc_id);
+        }
 
         {
             let sync_kv = dwskv.sync_kv();
@@ -456,6 +414,8 @@ impl Server {
                     doc_id.clone(),
                     cancellation_token.clone(),
                     metrics.clone(),
+                    self.store.clone(),
+                    loaded_at,
                 )
                 .instrument(span!(Level::INFO, "save_loop", doc_id=%doc_id)),
             );
@@ -522,6 +482,7 @@ impl Server {
         tracing::info!("Exiting gc_loop");
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn doc_persistence_worker(
         mut recv: Receiver<()>,
         sync_kv: Arc<SyncKv>,
@@ -529,6 +490,8 @@ impl Server {
         doc_id: String,
         cancellation_token: CancellationToken,
         metrics: Metrics,
+        store: Option<Arc<Box<dyn Store>>>,
+        loaded_at: std::time::Instant,
     ) {
         let mut last_save = std::time::Instant::now();
 
@@ -585,6 +548,9 @@ impl Server {
                 break;
             }
         }
+        if let Some(store) = &store {
+            store.release_doc_key(&doc_id, loaded_at);
+        }
         tracing::info!("Terminating loop for {}", doc_id);
     }
 
@@ -605,21 +571,52 @@ impl Server {
             .map(|d| d))
     }
 
+    /// Hands the store the doc key the backend pushed, before the doc is loaded. A bad key is a
+    /// 400: the doc never falls back to plaintext.
+    async fn push_doc_key(&self, headers: &HeaderMap, doc_id: &str) -> Result<(), AppError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let Some(value) = headers.get(DOC_KEY_HEADER) else {
+            // without a key every persist of this doc fails: refuse now instead of losing edits later.
+            if store.needs_doc_key(doc_id) {
+                return Err(AppError(
+                    StatusCode::BAD_REQUEST,
+                    anyhow!("{DOC_KEY_HEADER} required"),
+                ));
+            }
+            return Ok(());
+        };
+        let key = value
+            .to_str()
+            .ok()
+            .and_then(SealedDocKey::from_header)
+            .ok_or_else(|| {
+                AppError(
+                    StatusCode::BAD_REQUEST,
+                    anyhow!("Malformed {DOC_KEY_HEADER}"),
+                )
+            })?;
+        store
+            .push_doc_key(doc_id, &key.wrapped_key, &key.grant)
+            .await
+            .map_err(|e| match e {
+                StoreError::InvalidKey(_) => AppError(StatusCode::BAD_REQUEST, e.into()),
+                e => AppError(StatusCode::INTERNAL_SERVER_ERROR, e.into()),
+            })
+    }
+
     pub fn check_auth(
         &self,
         auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
     ) -> Result<(), AppError> {
-        if let Some(auth) = &self.authenticator {
-            if let Some(TypedHeader(headers::Authorization(bearer))) = auth_header {
-                if let Ok(()) =
-                    auth.verify_server_token(bearer.token(), current_time_epoch_millis())
-                {
-                    return Ok(());
-                }
+        match auth_header {
+            Some(TypedHeader(headers::Authorization(bearer)))
+                if self.is_server_token(bearer.token()) =>
+            {
+                Ok(())
             }
-            Err((StatusCode::UNAUTHORIZED, anyhow!("Unauthorized.")))?
-        } else {
-            Ok(())
+            _ => Err(AppError(StatusCode::UNAUTHORIZED, anyhow!("Unauthorized."))),
         }
     }
 
@@ -635,7 +632,6 @@ impl Server {
 
     pub fn routes(self: &Arc<Self>) -> Router {
         let protected = Router::new()
-            .route("/doc/ws/:doc_id", get(handle_socket_upgrade_deprecated))
             .route("/doc/:doc_id/as-update", get(get_doc_as_update_deprecated))
             .route("/doc/:doc_id/update", post(update_doc_deprecated))
             .route("/d/:doc_id/as-update", get(get_doc_as_update))
@@ -714,31 +710,12 @@ impl Server {
         s.serve_internal(listener, redact_errors, routes).await
     }
 
-    fn verify_doc_token(
-        &self,
-        token: Option<&str>,
-        doc: &str,
-    ) -> Result<(Authorization, Option<String>), AppError> {
-        if let Some(authenticator) = &self.authenticator {
-            if let Some(token) = token {
-                let claims = authenticator
-                    .verify_doc_token(token, doc, current_time_epoch_millis())
-                    .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
-                Ok((claims.authorization, claims.user_id))
-            } else {
-                Err((StatusCode::UNAUTHORIZED, anyhow!("No token provided.")))?
-            }
-        } else {
-            Ok((Authorization::Full, None))
-        }
-    }
-
     async fn issue_ticket(
         &self,
         doc_id: &str,
         user_id: String,
         authorization: Authorization,
-        grant: Option<Grant>,
+        sid: Option<String>,
     ) -> Result<String> {
         let mut bytes = [0u8; 32];
         getrandom::getrandom(&mut bytes)?;
@@ -751,40 +728,28 @@ impl Server {
                     user_id,
                     authorization,
                     expires_at: std::time::Instant::now() + TICKET_TTL,
-                    grant,
+                    sid,
                 },
             )
             .await;
         Ok(ticket)
     }
 
-    /// Resolves a signed token or a single-use ticket. Tickets are only valid for WebSocket upgrades.
-    async fn verify_token_or_ticket(
-        &self,
-        token: &str,
-        doc_id: &str,
-        websocket: bool,
-    ) -> Result<(Authorization, Option<String>, Option<Grant>), AppError> {
-        if !token.starts_with(TICKET_PREFIX) {
-            // In both modes: a socket needs a ticket, a signed token is for the backend's HTTP calls.
-            if websocket {
-                return Err(AppError(
-                    StatusCode::UNAUTHORIZED,
-                    anyhow!("WebSocket connections need a ticket"),
-                ));
-            }
-            let (authorization, user_id) = self.verify_doc_token(Some(token), doc_id)?;
-            return Ok((authorization, user_id, None));
-        }
-        if !websocket {
-            return Err(AppError(
-                StatusCode::UNAUTHORIZED,
-                anyhow!("Tickets are only valid for WebSocket connections"),
-            ));
-        }
+    /// Redeems a single-use ticket.
+    async fn verify_ticket(&self, token: &str, doc_id: &str) -> Result<VerifiedIdentity, AppError> {
         match self.tickets.remove(token).await {
+            Some(t)
+                if t.sid
+                    .as_ref()
+                    .is_some_and(|s| self.revoked_sids.contains_key(s)) =>
+            {
+                Err(AppError(
+                    StatusCode::UNAUTHORIZED,
+                    anyhow!("Session revoked"),
+                ))
+            }
             Some(t) if t.doc_id == doc_id && std::time::Instant::now() < t.expires_at => {
-                Ok((t.authorization, Some(t.user_id), t.grant))
+                Ok(VerifiedIdentity(t.authorization, Some(t.user_id), t.sid, Some(t.expires_at - TICKET_TTL)))
             }
             _ => Err(AppError(
                 StatusCode::UNAUTHORIZED,
@@ -802,65 +767,50 @@ impl Server {
     }
 }
 
-#[derive(Deserialize)]
-struct HandlerParams {
-    token: Option<String>,
-}
-
+// All authorization types allow reading the document; `validate_user_middleware` checked the caller.
 async fn get_doc_as_update(
     State(server_state): State<Arc<Server>>,
     Path(doc_id): Path<String>,
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
 ) -> Result<Response, AppError> {
-    // All authorization types allow reading the document.
-    let token = get_token_from_header(auth_header);
-    let _ = server_state.verify_doc_token(token.as_deref(), &doc_id)?;
-
     let dwskv = server_state
         .get_or_create_doc(&doc_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let update = dwskv.as_update();
-    tracing::debug!("update: {:?}", update);
-    Ok(update.into_response())
+    Ok(dwskv.as_update().into_response())
 }
 
 async fn get_doc_as_update_deprecated(
     Path(doc_id): Path<String>,
     State(server_state): State<Arc<Server>>,
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
 ) -> Result<Response, AppError> {
     tracing::warn!("/doc/:doc_id/as-update is deprecated; call /doc/:doc_id/auth instead and then call as-update on the returned base URL.");
-    get_doc_as_update(State(server_state), Path(doc_id), auth_header).await
+    get_doc_as_update(State(server_state), Path(doc_id)).await
 }
 
 async fn update_doc_deprecated(
     Path(doc_id): Path<String>,
     State(server_state): State<Arc<Server>>,
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
+    identity: Extension<VerifiedIdentity>,
     body: Bytes,
 ) -> Result<Response, AppError> {
     tracing::warn!("/doc/:doc_id/update is deprecated; call /doc/:doc_id/auth instead and then call update on the returned base URL.");
-    update_doc(Path(doc_id), State(server_state), auth_header, body).await
+    update_doc(Path(doc_id), State(server_state), identity, body).await
 }
 
 async fn get_doc_as_update_single(
     State(server_state): State<Arc<Server>>,
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
 ) -> Result<Response, AppError> {
     let doc_id = server_state.get_single_doc_id()?;
-    get_doc_as_update(State(server_state), Path(doc_id), auth_header).await
+    get_doc_as_update(State(server_state), Path(doc_id)).await
 }
 
 async fn update_doc(
     Path(doc_id): Path<String>,
     State(server_state): State<Arc<Server>>,
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
+    Extension(VerifiedIdentity(authorization, ..)): Extension<VerifiedIdentity>,
     body: Bytes,
 ) -> Result<Response, AppError> {
-    let token = get_token_from_header(auth_header);
-    let (authorization, _user_id) = server_state.verify_doc_token(token.as_deref(), &doc_id)?;
     update_doc_inner(doc_id, server_state, authorization, body).await
 }
 
@@ -908,7 +858,8 @@ async fn handle_socket_upgrade(
     Path(doc_id): Path<String>,
     authorization: Authorization,
     user_id: Option<String>,
-    crypto: SocketCrypto,
+    sid: Option<String>,
+    issued: Option<std::time::Instant>,
     State(server_state): State<Arc<Server>>,
 ) -> Result<Response, AppError> {
     // Read-only clients may open a stored doc that is not loaded yet, but never create one.
@@ -938,47 +889,17 @@ async fn handle_socket_upgrade(
             metrics,
             doc_id,
             server_state_for_socket,
-            crypto,
+            sid,
+            issued,
         )
     }))
-}
-
-async fn handle_socket_upgrade_deprecated(
-    ws: WebSocketUpgrade,
-    Path(doc_id): Path<String>,
-    Query(params): Query<HandlerParams>,
-    State(server_state): State<Arc<Server>>,
-) -> Result<Response, AppError> {
-    tracing::warn!(
-        "/doc/ws/:doc_id is deprecated; call /doc/:doc_id/auth instead and use the returned URL."
-    );
-    // This route takes no ticket, and signed tokens no longer open sockets.
-    if server_state.authenticator.is_some() {
-        return Err(AppError(
-            StatusCode::UNAUTHORIZED,
-            anyhow!("WebSocket connections need a ticket"),
-        ));
-    }
-    let (authorization, user_id) =
-        server_state.verify_doc_token(params.token.as_deref(), &doc_id)?;
-    let crypto = server_state.socket_crypto(None)?;
-    handle_socket_upgrade(
-        ws,
-        Path(doc_id),
-        authorization,
-        user_id,
-        crypto,
-        State(server_state),
-    )
-    .await
 }
 
 async fn handle_socket_upgrade_full_path(
     ws: WebSocketUpgrade,
     Path((doc_id, doc_id2)): Path<(String, String)>,
-    Query(params): Query<HandlerParams>,
     State(server_state): State<Arc<Server>>,
-    identity: Option<Extension<VerifiedIdentity>>,
+    Extension(VerifiedIdentity(authorization, user_id, sid, issued)): Extension<VerifiedIdentity>,
 ) -> Result<Response, AppError> {
     if doc_id != doc_id2 {
         return Err(AppError(
@@ -986,24 +907,13 @@ async fn handle_socket_upgrade_full_path(
             anyhow!("For Yjs compatibility, the doc_id appears twice in the URL. It must be the same in both places, but we got {} and {}.", doc_id, doc_id2),
         ));
     }
-    // A ticket is gone once the middleware consumes it, so reuse the middleware's result.
-    let (authorization, user_id, grant) = match identity {
-        Some(Extension(VerifiedIdentity(authorization, user_id, grant))) => {
-            (authorization, user_id, grant)
-        }
-        None => {
-            let (authorization, user_id) =
-                server_state.verify_doc_token(params.token.as_deref(), &doc_id)?;
-            (authorization, user_id, None)
-        }
-    };
-    let crypto = server_state.socket_crypto(grant)?;
     handle_socket_upgrade(
         ws,
         Path(doc_id),
         authorization,
         user_id,
-        crypto,
+        sid,
+        issued,
         State(server_state),
     )
     .await
@@ -1027,13 +937,13 @@ async fn handle_socket_upgrade_single(
     // headers to be used for authorization. Plane mode carries no userId claim,
     // so the periodic mid-session poll never runs for these connections.
     let authorization = get_authorization_from_plane_header(headers)?;
-    let crypto = server_state.socket_crypto(None)?;
     handle_socket_upgrade(
         ws,
         Path(single_doc_id),
         authorization,
         None,
-        crypto,
+        None,
+        None,
         State(server_state),
     )
     .await
@@ -1049,28 +959,25 @@ async fn handle_socket(
     metrics: Metrics,
     doc_id: String,
     server_state: Arc<Server>,
-    crypto: SocketCrypto,
+    sid: Option<String>,
+    issued: Option<std::time::Instant>,
 ) {
     let conn_cancel = CancellationToken::new();
-    let (mut sealer, mut opener, mut session) = (None::<FrameCipher>, None::<FrameCipher>, None);
-    if let SocketCrypto::Encrypted(grant) = crypto {
-        sealer =
-            Some(FrameCipher::new(&grant.key, ws_crypto::SERVER_TO_CLIENT).expect("32-byte key"));
-        opener =
-            Some(FrameCipher::new(&grant.key, ws_crypto::CLIENT_TO_SERVER).expect("32-byte key"));
-        let conn_id = server_state
-            .next_conn_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        server_state
-            .sessions
-            .entry(grant.sid.clone())
-            .or_default()
-            .push((conn_id, conn_cancel.clone()));
-        // A revoke between the upgrade check and the insert above would otherwise miss this socket.
-        if server_state.revoked_sids.contains_key(&grant.sid) {
+    let conn_id = server_state
+        .next_conn_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    server_state
+        .conns
+        .insert(conn_id, (sid.clone(), doc_id.clone(), conn_cancel.clone()));
+    // A revoke between the ticket check and the insert above would otherwise miss this socket.
+    if sid.is_some_and(|s| server_state.revoked_sids.contains_key(&s)) {
+        conn_cancel.cancel();
+    }
+    // the same for a ticket redeemed before its doc's sessions were closed.
+    if let (Some(issued), Some(closed)) = (issued, server_state.closed_docs.get(&doc_id).await) {
+        if issued <= closed {
             conn_cancel.cancel();
         }
-        session = Some((grant.sid, conn_id));
     }
 
     metrics.active_connections.add(1, &[]);
@@ -1093,10 +1000,6 @@ async fn handle_socket(
                 msg = recv.recv() => {
                     let Some(msg) = msg else {
                         break;
-                    };
-                    let msg = match &mut sealer {
-                        Some(sealer) => sealer.seal(&msg),
-                        None => msg,
                     };
                     let _ = sink.send(Message::Binary(msg)).await;
                 }
@@ -1123,8 +1026,7 @@ async fn handle_socket(
     // Periodically re-checks with the Xyne backend that this connection's
     // user still has access, so a mid-session permission revocation closes
     // the connection instead of leaving it open until the client reconnects.
-    // Only runs when the token carried a userId (i.e. a signing key is
-    // configured) — see validate_user_middleware for why that's optional.
+    // Only runs when the ticket carried a userId.
     if let Some(user_id) = user_id {
         let server_state_poll = server_state.clone();
         let doc_id_poll = doc_id.clone();
@@ -1178,24 +1080,10 @@ async fn handle_socket(
                         metrics.websocket_failures.add(1, &[]);
                         break;
                     }
-                    _ if opener.is_some() => {
-                        tracing::warn!(doc_id = %doc_id, "Non-binary frame on an encrypted socket; closing");
-                        break;
-                    }
                     _ => {
                         tracing::warn!(doc_id = %doc_id, "Received non-binary message");
                         continue;
                     }
-                };
-                let msg = match &mut opener {
-                    Some(opener) => match opener.open(&msg) {
-                        Ok(msg) => msg,
-                        Err(e) => {
-                            tracing::warn!(doc_id = %doc_id, ?e, "WebSocket frame rejected; closing");
-                            break;
-                        }
-                    },
-                    None => msg,
                 };
 
                 let start = std::time::Instant::now();
@@ -1217,12 +1105,7 @@ async fn handle_socket(
         }
     }
 
-    if let Some((sid, conn_id)) = session {
-        server_state.sessions.remove_if_mut(&sid, |_, conns| {
-            conns.retain(|(id, _)| *id != conn_id);
-            conns.is_empty()
-        });
-    }
+    server_state.conns.remove(&conn_id);
     metrics.active_connections.add(-1, &[]);
 }
 
@@ -1292,6 +1175,7 @@ async fn auth_doc(
     TypedHeader(host): TypedHeader<headers::Host>,
     State(server_state): State<Arc<Server>>,
     Path(doc_id): Path<String>,
+    headers: HeaderMap,
     body: Option<Json<AuthDocRequest>>,
 ) -> Result<Json<ClientToken>, AppError> {
     server_state.check_auth(auth_header)?;
@@ -1299,44 +1183,36 @@ async fn auth_doc(
     let Json(AuthDocRequest {
         authorization,
         user_id,
-        valid_for_seconds,
-        ticket,
-        ws_key,
+        sid,
     }) = body.unwrap_or_default();
 
     let Some(user_id) = user_id else {
         Err((StatusCode::FORBIDDEN, anyhow!("userId is required")))?
     };
-
-    if !server_state.doc_exists(&doc_id).await {
-        Err((StatusCode::NOT_FOUND, anyhow!("Doc {} not found", doc_id)))?;
+    if sid
+        .as_ref()
+        .is_some_and(|s| server_state.revoked_sids.contains_key(s))
+    {
+        Err((StatusCode::UNAUTHORIZED, anyhow!("Session revoked")))?;
     }
 
-    let valid_for_seconds = valid_for_seconds.unwrap_or(DEFAULT_EXPIRATION_SECONDS);
-    let expiration_time =
-        ExpirationTimeEpochMillis(current_time_epoch_millis() + valid_for_seconds * 1000);
+    server_state.push_doc_key(&headers, &doc_id).await?;
 
-    // With encryption off, wsKey is ignored and the ticket opens a plain socket.
-    let grant = match (&server_state.ws_grant_key, ws_key, ticket) {
-        (Some(key), Some(w), true) => Some(server_state.accept_grant(key, &w, &doc_id).await?),
-        // The socket would be refused at the upgrade, so refuse the ticket now.
-        (Some(_), None, true) => Err((StatusCode::CONFLICT, anyhow!("wsKey is required")))?,
-        _ => None,
-    };
-    let ws_encrypted = grant.is_some() && server_state.authenticator.is_some();
-
-    let token = match &server_state.authenticator {
-        None => None,
-        Some(_) if ticket => Some(
-            server_state
-                .issue_ticket(&doc_id, user_id, authorization, grant)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
-        ),
-        Some(auth) => {
-            Some(auth.gen_doc_token(&doc_id, Some(user_id), authorization, expiration_time))
+    // the backend opens a canvas's doc here on first use, so a missing doc is created.
+    if !server_state.doc_exists(&doc_id).await {
+        if !validate_doc_name(&doc_id) {
+            Err((StatusCode::BAD_REQUEST, anyhow!("Invalid document name")))?;
         }
-    };
+        server_state
+            .get_or_create_doc(&doc_id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+
+    let token = server_state
+        .issue_ticket(&doc_id, user_id, authorization, sid)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let url = if let Some(url_prefix) = &server_state.url_prefix {
         let mut url_prefix = url_prefix.clone();
@@ -1372,59 +1248,70 @@ async fn auth_doc(
         url,
         base_url: Some(base_url),
         doc_id,
-        token,
+        token: Some(token),
         authorization,
-        ws_encrypted,
     }))
 }
 
 #[derive(Deserialize)]
 struct CloseSessionsRequest {
+    #[serde(default)]
     sids: Vec<String>,
+    #[serde(default, rename = "docIds")]
+    doc_ids: Vec<String>,
 }
 
-/// Closes every encrypted socket of these auth sessions and refuses their unused tickets.
-/// Plain sockets carry no sid, so they stay open.
+/// Closes every socket of these auth sessions and refuses their unused tickets. Closes every
+/// socket of these docs and drops their unused tickets; clients reconnect with a new ticket.
 async fn close_sessions(
     auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
     State(server_state): State<Arc<Server>>,
     Json(body): Json<CloseSessionsRequest>,
 ) -> Result<StatusCode, AppError> {
     server_state.check_auth(auth_header)?;
-    server_state.close_sessions(&body.sids).await;
+    server_state.close_sessions(&body.sids, &body.doc_ids).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Runs in front of `as-update`, `update`, and the WebSocket-upgrade routes.
-/// Resolves the request's token to a userId (via `token_identities`, set at
-/// `/doc/:doc_id/auth` time) and asks the Xyne backend whether that user
-/// still has access to this doc. Rejects with 403 if there's no token, no
-/// associated userId, or the backend denies access.
+/// `as-update` and `update` take a signed server token:
+/// the backend checked access before calling.
+/// A socket redeems a ticket, and the Xyne backend confirms its user still has access to this
+/// doc. 401 without a valid key or ticket, 403 if access is denied.
 async fn validate_user_middleware(
     State(server_state): State<Arc<Server>>,
     Path(params): Path<HashMap<String, String>>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    if server_state.authenticator.is_none() {
-        return Ok(next.run(req).await);
-    }
-
     let doc_id = params
         .get("doc_id")
         .cloned()
         .ok_or_else(|| AppError(StatusCode::BAD_REQUEST, anyhow!("Missing doc_id")))?;
 
-    let token = extract_request_token(&req)
-        .ok_or_else(|| AppError(StatusCode::FORBIDDEN, anyhow!("Missing token")))?;
-
     // Only `/d/:doc_id/ws/:doc_id2` has a second doc id.
     let websocket = params.contains_key("doc_id2");
-    let (authorization, user_id, grant) = server_state
-        .verify_token_or_ticket(&token, &doc_id, websocket)
-        .await?;
-    req.extensions_mut()
-        .insert(VerifiedIdentity(authorization, user_id.clone(), grant));
+    let bearer = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    if !websocket {
+        if !bearer.is_some_and(|t| server_state.is_server_token(t)) {
+            return Err(AppError(StatusCode::UNAUTHORIZED, anyhow!("Unauthorized.")));
+        }
+        server_state.push_doc_key(req.headers(), &doc_id).await?;
+        req.extensions_mut()
+            .insert(VerifiedIdentity(Authorization::Full, None, None, None));
+        return Ok(next.run(req).await);
+    }
+
+    let token = extract_request_token(&req)
+        .ok_or_else(|| AppError(StatusCode::UNAUTHORIZED, anyhow!("Missing token")))?;
+
+    let identity = server_state.verify_ticket(&token, &doc_id).await?;
+    let (authorization, user_id) = (identity.0, identity.1.clone());
+    req.extensions_mut().insert(identity);
 
     let Some(user_id) = user_id else {
         return Err(AppError(
@@ -1458,16 +1345,6 @@ fn extract_request_token(req: &Request) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn get_token_from_header(
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
-) -> Option<String> {
-    if let Some(TypedHeader(headers::Authorization(bearer))) = auth_header {
-        Some(bearer.token().to_string())
-    } else {
-        None
-    }
-}
-
 #[derive(Deserialize)]
 struct PlaneVerifiedUserData {
     authorization: Authorization,
@@ -1489,12 +1366,24 @@ mod test {
     use super::*;
     use y_sweet_core::api_types::Authorization;
 
+    fn server_token(server: &Server) -> String {
+        server.authenticator.as_ref().unwrap().server_token()
+    }
+
+    fn server_header(
+        server: &Server,
+    ) -> Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>> {
+        Some(TypedHeader(
+            headers::Authorization::bearer(&server_token(server)).unwrap(),
+        ))
+    }
+
     #[tokio::test]
     async fn test_auth_doc() {
         let server_state = Server::new(
             None,
             Duration::from_secs(60),
-            None,
+            Some(Authenticator::gen_key().unwrap()),
             None,
             None,
             CancellationToken::new(),
@@ -1513,18 +1402,17 @@ mod test {
         let doc_id = server_state.create_doc().await.unwrap();
 
         let token = auth_doc(
-            None,
+            server_header(&server_state),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),
             State(Arc::new(server_state)),
             Path(doc_id.clone()),
+            HeaderMap::new(),
             Some(Json(AuthDocRequest {
                 authorization: Authorization::Full,
                 user_id: Some("u1".to_string()),
-                valid_for_seconds: None,
-                ticket: false,
-                ws_key: None,
+                ..Default::default()
             })),
         )
         .await
@@ -1533,8 +1421,7 @@ mod test {
         let expected_url = format!("ws://localhost/d/{doc_id}/ws?docId={doc_id}");
         assert_eq!(token.url, expected_url);
         assert_eq!(token.doc_id, doc_id);
-        assert!(token.token.is_none());
-        assert!(!token.ws_encrypted);
+        assert!(token.token.as_deref().unwrap().starts_with(TICKET_PREFIX));
     }
 
     #[tokio::test]
@@ -1543,7 +1430,7 @@ mod test {
         let server_state = Server::new(
             None,
             Duration::from_secs(60),
-            None,
+            Some(Authenticator::gen_key().unwrap()),
             Some(prefix),
             None,
             CancellationToken::new(),
@@ -1562,12 +1449,13 @@ mod test {
         let doc_id = server_state.create_doc().await.unwrap();
 
         let token = auth_doc(
-            None,
+            server_header(&server_state),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),
             State(Arc::new(server_state)),
             Path(doc_id.clone()),
+            HeaderMap::new(),
             Some(Json(AuthDocRequest {
                 user_id: Some("u1".to_string()),
                 ..Default::default()
@@ -1579,7 +1467,7 @@ mod test {
         let expected_url = format!("wss://foo.bar/d/{doc_id}/ws?docId={doc_id}");
         assert_eq!(token.url, expected_url);
         assert_eq!(token.doc_id, doc_id);
-        assert!(token.token.is_none());
+        assert!(token.token.as_deref().unwrap().starts_with(TICKET_PREFIX));
     }
 
     #[tokio::test]
@@ -1588,7 +1476,7 @@ mod test {
         let server_state = Server::new(
             None,
             Duration::from_secs(60),
-            None,
+            Some(Authenticator::gen_key().unwrap()),
             Some(prefix),
             None,
             CancellationToken::new(),
@@ -1607,12 +1495,13 @@ mod test {
         let doc_id = server_state.create_doc().await.unwrap();
 
         let token = auth_doc(
-            None,
+            server_header(&server_state),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),
             State(Arc::new(server_state)),
             Path(doc_id.clone()),
+            HeaderMap::new(),
             Some(Json(AuthDocRequest {
                 user_id: Some("u1".to_string()),
                 ..Default::default()
@@ -1626,7 +1515,7 @@ mod test {
         let expected_base_url = format!("https://foo.bar/my-prefix/d/{doc_id}");
         assert_eq!(token.base_url, Some(expected_base_url));
         assert_eq!(token.doc_id, doc_id);
-        assert!(token.token.is_none());
+        assert!(token.token.as_deref().unwrap().starts_with(TICKET_PREFIX));
     }
 
     #[test]
@@ -1711,20 +1600,14 @@ mod test {
         (Arc::new(server), doc_id)
     }
 
-    async fn request_token(server: &Arc<Server>, doc_id: &str, ticket: bool) -> String {
-        auth_request(server, doc_id, ticket, None)
-            .await
-            .unwrap()
-            .0
-            .token
-            .unwrap()
+    async fn request_token(server: &Arc<Server>, doc_id: &str) -> String {
+        auth_request(server, doc_id).await.unwrap().0.token.unwrap()
     }
 
+    /// Authenticated with a signed server token.
     async fn auth_request(
         server: &Arc<Server>,
         doc_id: &str,
-        ticket: bool,
-        ws_key: Option<String>,
     ) -> Result<Json<ClientToken>, AppError> {
         let server_token = server.authenticator.as_ref().unwrap().server_token();
         auth_doc(
@@ -1736,12 +1619,11 @@ mod test {
             ))),
             State(server.clone()),
             Path(doc_id.to_string()),
+            HeaderMap::new(),
             Some(Json(AuthDocRequest {
                 authorization: Authorization::ReadOnly,
                 user_id: Some("u1".to_string()),
-                valid_for_seconds: None,
-                ticket,
-                ws_key,
+                ..Default::default()
             })),
         )
         .await
@@ -1750,106 +1632,40 @@ mod test {
     #[tokio::test]
     async fn test_ticket_is_single_use() {
         let (server, doc_id) = ticket_server().await;
-        let ticket = request_token(&server, &doc_id, true).await;
+        let ticket = request_token(&server, &doc_id).await;
         assert!(ticket.starts_with(TICKET_PREFIX));
 
-        let (authorization, user_id, _) = server
-            .verify_token_or_ticket(&ticket, &doc_id, true)
-            .await
-            .unwrap();
+        let VerifiedIdentity(authorization, user_id, ..) =
+            server.verify_ticket(&ticket, &doc_id).await.unwrap();
         assert!(authorization == Authorization::ReadOnly);
         assert_eq!(user_id.as_deref(), Some("u1"));
 
-        let err = server
-            .verify_token_or_ticket(&ticket, &doc_id, true)
-            .await
-            .err()
-            .unwrap();
+        let err = server.verify_ticket(&ticket, &doc_id).await.err().unwrap();
         assert_eq!(err.0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn test_expired_ticket_rejected() {
         let (server, doc_id) = ticket_server().await;
-        let ticket = request_token(&server, &doc_id, true).await;
+        let ticket = request_token(&server, &doc_id).await;
         let mut entry = server.tickets.get(&ticket).await.unwrap();
         entry.expires_at = std::time::Instant::now() - Duration::from_millis(1);
         server.tickets.insert(ticket.clone(), entry).await;
 
-        let err = server
-            .verify_token_or_ticket(&ticket, &doc_id, true)
-            .await
-            .err()
-            .unwrap();
+        let err = server.verify_ticket(&ticket, &doc_id).await.err().unwrap();
         assert_eq!(err.0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn test_ticket_doc_mismatch_rejected() {
         let (server, doc_id) = ticket_server().await;
-        let ticket = request_token(&server, &doc_id, true).await;
+        let ticket = request_token(&server, &doc_id).await;
         let err = server
-            .verify_token_or_ticket(&ticket, "other-doc", true)
+            .verify_ticket(&ticket, "other-doc")
             .await
             .err()
             .unwrap();
         assert_eq!(err.0, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn test_ticket_rejected_outside_websocket() {
-        let (server, doc_id) = ticket_server().await;
-        let ticket = request_token(&server, &doc_id, true).await;
-        let err = server
-            .verify_token_or_ticket(&ticket, &doc_id, false)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn test_signed_token_http_only() {
-        let (server, doc_id) = ticket_server().await;
-        let token = request_token(&server, &doc_id, false).await;
-        assert!(!token.starts_with(TICKET_PREFIX));
-        for _ in 0..2 {
-            let (_, user_id, _) = server
-                .verify_token_or_ticket(&token, &doc_id, false)
-                .await
-                .unwrap();
-            assert_eq!(user_id.as_deref(), Some("u1"));
-        }
-        let Err(err) = server.verify_token_or_ticket(&token, &doc_id, true).await else {
-            panic!("a signed token opened a socket");
-        };
-        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
-    }
-
-    async fn ws_server() -> String {
-        let server = Server::new(
-            None,
-            Duration::from_secs(60),
-            None,
-            None,
-            None,
-            CancellationToken::new(),
-            true,
-            None,
-            false,
-            None,
-            None,
-            DEFAULT_VALIDATE_POLL_EVERY,
-            DEFAULT_VALIDATE_RETRY_ATTEMPTS,
-            DEFAULT_VALIDATE_RETRY_DELAY,
-        )
-        .await
-        .unwrap();
-        let doc_id = server.create_doc().await.unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(server.serve(listener, false));
-        format!("ws://{addr}/d/{doc_id}/ws/{doc_id}")
     }
 
     type Client = tokio_tungstenite::WebSocketStream<
@@ -1890,16 +1706,13 @@ mod test {
 
     const SYNC_STEP_1_EMPTY: [u8; 4] = [0, 0, 1, 0];
 
-    #[tokio::test]
-    async fn test_ws_plain_mode_unchanged() {
-        let url = ws_server().await;
-        let mut ws = connect(&url).await.unwrap();
-        assert_eq!(next_binary(&mut ws).await.unwrap()[..2], [0, 0]);
+    async fn assert_plain_sync(ws: &mut Client) {
+        assert_eq!(next_binary(ws).await.unwrap()[..2], [0, 0]);
         ws.send(WsMessage::Binary(SYNC_STEP_1_EMPTY.to_vec()))
             .await
             .unwrap();
         let mut saw_step_2 = false;
-        while let Some(frame) = next_binary(&mut ws).await {
+        while let Some(frame) = next_binary(ws).await {
             if frame[..2] == [0, 1] {
                 saw_step_2 = true;
                 break;
@@ -1908,23 +1721,16 @@ mod test {
         assert!(saw_step_2);
     }
 
-    use base64::engine::general_purpose::STANDARD;
-    use ws_crypto::{CLIENT_TO_SERVER, SERVER_TO_CLIENT};
-
-    const SOCKET_KEY: [u8; 32] = [9; 32];
-
-    /// A wsKey as the encryption service mints it.
-    fn grant(doc_id: &str, sid: &str, exp_in_ms: i64) -> String {
-        let exp = current_time_epoch_millis() as i64 + exp_in_ms;
-        let json = format!(
-            r#"{{"k":"{}","doc":"{doc_id}","sid":"{sid}","exp":{exp}}}"#,
-            STANDARD.encode(SOCKET_KEY)
-        );
-        ws_crypto::test::wrap_grant(&json)
+    #[tokio::test]
+    async fn test_ws_sync() {
+        let (server, doc_id, url) = served().await;
+        let ticket = server_ticket(&server, &doc_id, None).await;
+        let mut ws = connect(&format!("{url}?token={ticket}")).await.unwrap();
+        assert_plain_sync(&mut ws).await;
     }
 
-    /// A y-sweet with auth, WS encryption and a backend that allows every validate call.
-    async fn encrypted_server() -> (Arc<Server>, String, String) {
+    /// A y-sweet with auth and a backend that allows every validate call.
+    async fn served() -> (Arc<Server>, String, String) {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_url = format!("http://{}", backend.local_addr().unwrap());
         let app = axum::Router::new().route(
@@ -1950,10 +1756,7 @@ mod test {
             DEFAULT_VALIDATE_RETRY_DELAY,
         )
         .await
-        .unwrap()
-        .with_ws_encryption(Some(
-            WsGrantKey::from_base64(ws_crypto::test::private_key()).unwrap(),
-        ));
+        .unwrap();
         let doc_id = server.create_doc().await.unwrap();
         let server = Arc::new(server);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1966,88 +1769,37 @@ mod test {
         (server, doc_id, url)
     }
 
-    async fn encrypted_ticket(server: &Arc<Server>, doc_id: &str, sid: &str) -> String {
-        let token = auth_request(server, doc_id, true, Some(grant(doc_id, sid, 30_000)))
-            .await
-            .unwrap()
-            .0;
-        assert!(token.ws_encrypted);
-        token.token.unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_ws_encrypted_round_trip() {
-        let (server, doc_id, url) = encrypted_server().await;
-        let ticket = encrypted_ticket(&server, &doc_id, "s1").await;
-        let mut ws = connect(&format!("{url}?token={ticket}")).await.unwrap();
-        let mut seal = FrameCipher::new(&SOCKET_KEY, CLIENT_TO_SERVER).unwrap();
-        let mut open = FrameCipher::new(&SOCKET_KEY, SERVER_TO_CLIENT).unwrap();
-
-        let first = next_binary(&mut ws).await.unwrap();
-        assert_eq!(open.open(&first).unwrap()[..2], [0, 0]);
-        ws.send(WsMessage::Binary(seal.seal(&SYNC_STEP_1_EMPTY)))
-            .await
-            .unwrap();
-        let mut saw_step_2 = false;
-        while let Some(frame) = next_binary(&mut ws).await {
-            if open.open(&frame).unwrap()[..2] == [0, 1] {
-                saw_step_2 = true;
-                break;
-            }
-        }
-        assert!(saw_step_2);
-
-        // A plaintext frame closes the socket.
-        ws.send(WsMessage::Binary(SYNC_STEP_1_EMPTY.to_vec()))
-            .await
-            .unwrap();
-        assert!(closes(&mut ws, true).await);
-    }
-
-    #[tokio::test]
-    async fn test_bad_grants_rejected() {
-        let (server, doc_id, _) = encrypted_server().await;
-        let other_doc = server.create_doc().await.unwrap();
-        for w in [
-            grant(&other_doc, "s1", 30_000),
-            grant(&doc_id, "s1", -1),
-            "not base64!".to_string(),
-        ] {
-            let res = auth_request(&server, &doc_id, true, Some(w)).await;
-            assert!(matches!(res, Err(AppError(StatusCode::BAD_REQUEST, _))));
-        }
-
-        // One socket key never serves two tickets: their nonces would repeat.
-        let w = grant(&doc_id, "s1", 30_000);
-        assert!(auth_request(&server, &doc_id, true, Some(w.clone()))
-            .await
-            .is_ok());
-        let res = auth_request(&server, &doc_id, true, Some(w)).await;
-        assert!(matches!(res, Err(AppError(StatusCode::BAD_REQUEST, _))));
-    }
-
     #[tokio::test]
     async fn test_close_sessions() {
-        let (server, doc_id, url) = encrypted_server().await;
-        let ticket = encrypted_ticket(&server, &doc_id, "s1").await;
-        let unused = encrypted_ticket(&server, &doc_id, "s1").await;
-        let other = encrypted_ticket(&server, &doc_id, "s2").await;
+        let (server, doc_id, url) = served().await;
+        let ticket = server_ticket(&server, &doc_id, Some("s1")).await;
+        let unused = server_ticket(&server, &doc_id, Some("s1")).await;
+        let other = server_ticket(&server, &doc_id, Some("s2")).await;
         let mut ws = connect(&format!("{url}?token={ticket}")).await.unwrap();
         let mut kept = connect(&format!("{url}?token={other}")).await.unwrap();
         assert!(next_binary(&mut ws).await.is_some());
         assert!(next_binary(&mut kept).await.is_some());
 
-        server.close_sessions(&["s1".to_string()]).await;
+        server.close_sessions(&["s1".to_string()], &[]).await;
         assert!(closes(&mut ws, true).await);
         assert!(connect(&format!("{url}?token={unused}")).await.is_err());
-        let res = auth_request(&server, &doc_id, true, Some(grant(&doc_id, "s1", 30_000))).await;
+        let res = server_auth(
+            &server,
+            &doc_id,
+            AuthDocRequest {
+                user_id: Some("u1".to_string()),
+                sid: Some("s1".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
         assert!(matches!(res, Err(AppError(StatusCode::UNAUTHORIZED, _))));
         assert!(!closes(&mut kept, true).await);
     }
 
     #[tokio::test]
     async fn test_close_sessions_route_needs_server_token() {
-        let (_server, _doc_id, url) = encrypted_server().await;
+        let (_server, _doc_id, url) = served().await;
         let base = url.replace("ws://", "http://");
         let route = format!(
             "{}/internal/close-sessions",
@@ -2067,34 +1819,399 @@ mod test {
         }
     }
 
+    async fn server_auth(
+        server: &Arc<Server>,
+        doc_id: &str,
+        request: AuthDocRequest,
+    ) -> Result<Json<ClientToken>, AppError> {
+        auth_doc(
+            server_header(server),
+            TypedHeader(headers::Host::from(http::uri::Authority::from_static(
+                "localhost",
+            ))),
+            State(server.clone()),
+            Path(doc_id.to_string()),
+            HeaderMap::new(),
+            Some(Json(request)),
+        )
+        .await
+    }
+
+    /// A ticket the way the backend asks for one: with a server token.
+    async fn server_ticket(server: &Arc<Server>, doc_id: &str, sid: Option<&str>) -> String {
+        let token = server_auth(
+            server,
+            doc_id,
+            AuthDocRequest {
+                user_id: Some("u1".to_string()),
+                sid: sid.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        token.token.unwrap()
+    }
+
+    fn http_base(url: &str) -> String {
+        let base = url.replace("ws://", "http://");
+        base[..base.find("/d/").unwrap()].to_string()
+    }
+
     #[tokio::test]
-    async fn test_grant_minted_before_start_rejected() {
-        let (server, doc_id, _url) = encrypted_server().await;
-        let res = auth_request(&server, &doc_id, true, Some(grant(&doc_id, "s1", 1_000))).await;
+    async fn test_check_auth() {
+        let (server, _, _) = served().await;
+        let bearer = |t: &str| Some(TypedHeader(headers::Authorization::bearer(t).unwrap()));
+        let auth = server.authenticator.as_ref().unwrap();
+        assert!(server.check_auth(bearer(&auth.server_token())).is_ok());
+        let doc_token = auth.gen_doc_token(
+            "d1",
+            None,
+            Authorization::Full,
+            y_sweet_core::auth::ExpirationTimeEpochMillis::max(),
+        );
+        for wrong in [bearer(&doc_token), bearer("wrong"), None] {
+            let err = server.check_auth(wrong).err().unwrap();
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        }
+
+        let no_auth = Server::new(
+            None,
+            Duration::from_secs(60),
+            None,
+            None,
+            None,
+            CancellationToken::new(),
+            true,
+            None,
+            false,
+            None,
+            None,
+            DEFAULT_VALIDATE_POLL_EVERY,
+            DEFAULT_VALIDATE_RETRY_ATTEMPTS,
+            DEFAULT_VALIDATE_RETRY_DELAY,
+        )
+        .await
+        .unwrap();
+        assert!(no_auth.check_auth(bearer("anything")).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_server_token_on_as_update_and_update_only() {
+        let (server, doc_id, url) = served().await;
+        let base = http_base(&url);
+        let client = reqwest::Client::new();
+        let token = server_token(&server);
+
+        let doc = yrs::Doc::new();
+        let text = doc.get_or_insert_text("t");
+        {
+            use yrs::Text;
+            text.insert(&mut yrs::Transact::transact_mut(&doc), 0, "hi-api");
+        }
+        let update = yrs::ReadTxn::encode_state_as_update_v1(
+            &yrs::Transact::transact(&doc),
+            &yrs::StateVector::default(),
+        );
+        let res = client
+            .post(format!("{base}/d/{doc_id}/update"))
+            .bearer_auth(&token)
+            .body(update)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let res = client
+            .get(format!("{base}/d/{doc_id}/as-update"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body = res.bytes().await.unwrap();
+        assert!(body.windows(6).any(|w| w == b"hi-api"));
+
+        // Without a server token, every route but /ready and the ticket socket answers 401.
+        for (method, path) in [
+            ("GET", format!("/d/{doc_id}/as-update")),
+            ("POST", format!("/d/{doc_id}/update")),
+            ("POST", "/doc/new".to_string()),
+            ("POST", format!("/doc/{doc_id}/auth")),
+            ("POST", "/check_store".to_string()),
+            ("POST", "/internal/close-sessions".to_string()),
+        ] {
+            for bearer in [None, Some("wrong")] {
+                let mut req = client
+                    .request(method.parse().unwrap(), format!("{base}{path}"))
+                    .header("content-type", "application/json")
+                    .body("{}");
+                if let Some(b) = bearer {
+                    req = req.bearer_auth(b);
+                }
+                let status = req.send().await.unwrap().status();
+                assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{method} {path}");
+            }
+        }
+        // A ticket is only for the socket.
+        let ticket = request_token(&server, &doc_id).await;
+        let res = client
+            .get(format!("{base}/d/{doc_id}/as-update?token={ticket}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let ready = client.get(format!("{base}/ready")).send().await.unwrap();
+        assert_eq!(ready.status(), reqwest::StatusCode::OK);
+
+        // A server token never opens a socket.
+        let mut req =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                url.as_str(),
+            )
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        assert!(tokio_tungstenite::connect_async(req).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_auth_creates_missing_doc() {
+        let (server, _, _) = served().await;
+        let request = || AuthDocRequest {
+            user_id: Some("u1".to_string()),
+            ..Default::default()
+        };
+        let token = server_auth(&server, "new-doc", request()).await.unwrap().0;
+        assert!(server.doc_exists("new-doc").await);
+        assert!(token.token.as_deref().unwrap().starts_with(TICKET_PREFIX));
+
+        let res = server_auth(&server, "bad doc", request()).await;
         assert!(matches!(res, Err(AppError(StatusCode::BAD_REQUEST, _))));
     }
 
     #[tokio::test]
-    async fn test_encrypted_mode_rejects_credentials_without_socket_key() {
-        let (server, doc_id, url) = encrypted_server().await;
-        let res = auth_request(&server, &doc_id, true, None).await;
-        assert!(matches!(res, Err(AppError(StatusCode::CONFLICT, _))));
-        let token = request_token(&server, &doc_id, false).await;
-        assert!(connect(&format!("{url}?token={token}")).await.is_err());
+    async fn test_close_by_doc_and_plain_sid() {
+        let (server, doc_a, url_a) = served().await;
+        let doc_b = server.create_doc().await.unwrap();
+        let url_b = url_a.replace(&doc_a, &doc_b);
+        let open = |url: String, ticket: String| async move {
+            let mut ws = connect(&format!("{url}?token={ticket}")).await.unwrap();
+            assert!(next_binary(&mut ws).await.is_some());
+            ws
+        };
+        let unused_a = server_ticket(&server, &doc_a, None).await;
+        let unused_b = server_ticket(&server, &doc_b, None).await;
+        let mut a1 = open(url_a.clone(), server_ticket(&server, &doc_a, None).await).await;
+        let mut a2 = open(
+            url_a.clone(),
+            server_ticket(&server, &doc_a, Some("s9")).await,
+        )
+        .await;
+        let mut b = open(
+            url_b.clone(),
+            server_ticket(&server, &doc_b, Some("s1")).await,
+        )
+        .await;
+
+        let res = reqwest::Client::new()
+            .post(format!("{}/internal/close-sessions", http_base(&url_a)))
+            .bearer_auth(server_token(&server))
+            .json(&serde_json::json!({ "docIds": [doc_a] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::NO_CONTENT);
+        assert!(closes(&mut a1, true).await);
+        assert!(closes(&mut a2, true).await);
+        assert!(!closes(&mut b, true).await);
+        assert!(connect(&format!("{url_a}?token={unused_a}")).await.is_err());
+        let mut b2 = open(url_b.clone(), unused_b).await;
+        assert!(!closes(&mut b2, true).await);
+        open(url_a.clone(), server_ticket(&server, &doc_a, None).await).await;
+
+        // A plain socket with a sid closes with its session, and the session gets no new ticket.
+        let unused = server_ticket(&server, &doc_b, Some("s1")).await;
+        server.close_sessions(&["s1".to_string()], &[]).await;
+        assert!(closes(&mut b, true).await);
+        assert!(connect(&format!("{url_b}?token={unused}")).await.is_err());
+        let res = server_auth(
+            &server,
+            &doc_b,
+            AuthDocRequest {
+                user_id: Some("u1".to_string()),
+                sid: Some("s1".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(AppError(StatusCode::UNAUTHORIZED, _))));
+    }
+
+    /// Records the key calls a doc gets, in order.
+    #[derive(Clone, Default)]
+    struct KeyLog(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl KeyLog {
+        fn events(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+        fn log(&self, e: String) {
+            self.0.lock().unwrap().push(e);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Store for KeyLog {
+        async fn init(&self) -> y_sweet_core::store::Result<()> {
+            Ok(())
+        }
+        async fn get(&self, key: &str) -> y_sweet_core::store::Result<Option<Vec<u8>>> {
+            self.log(format!("get {key}"));
+            Ok(None)
+        }
+        async fn set(&self, _key: &str, _value: Vec<u8>) -> y_sweet_core::store::Result<()> {
+            Ok(())
+        }
+        async fn remove(&self, _key: &str) -> y_sweet_core::store::Result<()> {
+            Ok(())
+        }
+        async fn exists(&self, _key: &str) -> y_sweet_core::store::Result<bool> {
+            Ok(false)
+        }
+        async fn push_doc_key(
+            &self,
+            doc_id: &str,
+            wrapped_key: &str,
+            _grant: &str,
+        ) -> y_sweet_core::store::Result<()> {
+            if wrapped_key == "mismatch" {
+                return Err(StoreError::InvalidKey("mismatch".into()));
+            }
+            self.log(format!("push {doc_id} {wrapped_key}"));
+            Ok(())
+        }
+        fn release_doc_key(&self, doc_id: &str, _loaded_at: std::time::Instant) {
+            self.log(format!("release {doc_id}"));
+        }
+    }
+
+    fn doc_key_headers(wrapped_key: &str) -> HeaderMap {
+        let json = format!(r#"{{"wrappedKey":"{wrapped_key}","grant":"g"}}"#);
+        let mut h = HeaderMap::new();
+        h.insert(
+            DOC_KEY_HEADER,
+            base64::engine::general_purpose::STANDARD
+                .encode(json)
+                .parse()
+                .unwrap(),
+        );
+        h
+    }
+
+    async fn key_log_server(checkpoint: Duration) -> (Arc<Server>, KeyLog) {
+        let log = KeyLog::default();
+        let server = Server::new(
+            Some(Box::new(log.clone())),
+            checkpoint,
+            Some(Authenticator::gen_key().unwrap()),
+            None,
+            None,
+            CancellationToken::new(),
+            true,
+            None,
+            false,
+            None,
+            None,
+            DEFAULT_VALIDATE_POLL_EVERY,
+            DEFAULT_VALIDATE_RETRY_ATTEMPTS,
+            DEFAULT_VALIDATE_RETRY_DELAY,
+        )
+        .await
+        .unwrap();
+        (Arc::new(server), log)
+    }
+
+    async fn auth_with(
+        server: &Arc<Server>,
+        doc_id: &str,
+        headers: HeaderMap,
+    ) -> Result<Json<ClientToken>, AppError> {
+        auth_doc(
+            server_header(server),
+            TypedHeader(headers::Host::from(http::uri::Authority::from_static(
+                "localhost",
+            ))),
+            State(server.clone()),
+            Path(doc_id.to_string()),
+            headers,
+            Some(Json(AuthDocRequest {
+                user_id: Some("u1".to_string()),
+                ..Default::default()
+            })),
+        )
+        .await
     }
 
     #[tokio::test]
-    async fn test_plain_mode_ignores_ws_key() {
-        let (server, doc_id) = ticket_server().await;
-        let token = auth_request(&server, &doc_id, true, Some(grant(&doc_id, "s1", 30_000)))
+    async fn test_pushed_key_reaches_store_before_load() {
+        let (server, log) = key_log_server(Duration::from_secs(60)).await;
+        assert!(auth_with(&server, "d1", doc_key_headers("w1"))
             .await
-            .unwrap()
-            .0;
-        assert!(!token.ws_encrypted);
-        let (_, _, grant) = server
-            .verify_token_or_ticket(&token.token.unwrap(), &doc_id, true)
+            .is_ok());
+        assert_eq!(log.events()[..2], ["push d1 w1", "get d1/data.ysweet"]);
+
+        // HTTP doc routes take the header too.
+        let routes = server.routes();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(server.clone().serve_internal(listener, false, routes));
+        let res = reqwest::Client::new()
+            .get(format!("{base}/d/d1/as-update"))
+            .bearer_auth(server_token(&server))
+            .headers(doc_key_headers("w2"))
+            .send()
             .await
             .unwrap();
-        assert!(grant.is_none());
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert!(log.events().contains(&"push d1 w2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_bad_pushed_key_is_400() {
+        let (server, log) = key_log_server(Duration::from_secs(60)).await;
+        let mut malformed = HeaderMap::new();
+        malformed.insert(DOC_KEY_HEADER, "not base64!".parse().unwrap());
+        for headers in [malformed, doc_key_headers("mismatch")] {
+            let res = auth_with(&server, "d1", headers).await;
+            assert!(matches!(res, Err(AppError(StatusCode::BAD_REQUEST, _))));
+        }
+        // Refused before the doc was loaded.
+        assert!(log.events().is_empty());
+        assert!(!server.docs.contains_key("d1"));
+    }
+
+    #[tokio::test]
+    async fn test_key_kept_while_loaded_and_dropped_on_unload() {
+        let (server, log) = key_log_server(Duration::from_millis(50)).await;
+        assert!(auth_with(&server, "d1", doc_key_headers("w1"))
+            .await
+            .is_ok());
+        let awareness = server.docs.get("d1").unwrap().awareness();
+
+        // Many idle checkpoints while a socket holds the doc: the key stays.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!log.events().iter().any(|e| e.starts_with("release")));
+
+        drop(awareness);
+        for _ in 0..100 {
+            if log.events().contains(&"release d1".to_string()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!server.docs.contains_key("d1"));
+        assert_eq!(log.events().last().unwrap(), "release d1");
     }
 }

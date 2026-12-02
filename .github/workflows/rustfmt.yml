@@ -7,6 +7,9 @@ name: Rustfmt
 #       - "crates/**"
 on: workflow_dispatch
 
+permissions:
+  contents: read
+
 jobs:
   check-rust-format:
     runs-on: ubuntu-latest
@@ -14,7 +17,9 @@ jobs:
       run:
         working-directory: ./crates
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install clippy
         run: rustup update && rustup component add clippy
       - name: Check format

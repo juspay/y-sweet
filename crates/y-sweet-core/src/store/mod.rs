@@ -13,6 +13,8 @@ pub enum StoreError {
     NotAuthorized(String),
     #[error("Error connecting to store. {0}")]
     ConnectionError(String),
+    #[error("Invalid doc key. {0}")]
+    InvalidKey(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -25,6 +27,13 @@ pub trait Store: 'static {
     async fn set(&self, key: &str, value: Vec<u8>) -> Result<()>;
     async fn remove(&self, key: &str) -> Result<()>;
     async fn exists(&self, key: &str) -> Result<bool>;
+    /// Takes a doc's key that the backend pushed, sealed to this server. Stores that do not
+    /// encrypt ignore it.
+    async fn push_doc_key(&self, _doc_id: &str, _wrapped_key: &str, _grant: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Drops a doc's key once the doc is unloaded.
+    fn forget_doc_key(&self, _doc_id: &str) {}
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,4 +44,11 @@ pub trait Store: Send + Sync {
     async fn set(&self, key: &str, value: Vec<u8>) -> Result<()>;
     async fn remove(&self, key: &str) -> Result<()>;
     async fn exists(&self, key: &str) -> Result<bool>;
+    /// Takes a doc's key that the backend pushed, sealed to this server. Stores that do not
+    /// encrypt ignore it.
+    async fn push_doc_key(&self, _doc_id: &str, _wrapped_key: &str, _grant: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Drops a doc's key once the doc is unloaded.
+    fn forget_doc_key(&self, _doc_id: &str) {}
 }

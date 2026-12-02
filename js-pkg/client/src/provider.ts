@@ -87,10 +87,10 @@ export type YSweetProviderParams = {
   initialClientToken?: ClientToken
 
   /**
-   * If set, document state is stored locally for offline use and faster re-opens.
-   * Defaults to `false`; set to `true` to enable.
+   * With a key, document state is stored locally (AES-GCM under that key) for offline use and
+   * faster re-opens. `true` without a key stores nothing: there is no fallback key.
    */
-  offlineSupport?: boolean
+  offlineSupport?: boolean | { key: CryptoKey }
 
   /** Whether to show the debugger link. Defaults to true. */
   showDebuggerLink?: boolean
@@ -158,6 +158,7 @@ export class YSweetProvider {
   private showDebuggerLink = true
 
   private indexedDBProvider: IndexedDBProvider | null = null
+  private destroyed = false
 
   private retries: number = 0
 
@@ -211,9 +212,13 @@ export class YSweetProvider {
       }
     }
 
-    if (extraOptions.offlineSupport === true && typeof indexedDB !== 'undefined') {
+    const offline = extraOptions.offlineSupport
+    if (typeof offline === 'object' && typeof indexedDB !== 'undefined') {
       ;(async () => {
-        this.indexedDBProvider = await createIndexedDBProvider(doc, docId)
+        const store = await createIndexedDBProvider(doc, docId, offline.key)
+        // destroy() can run before the store opens; it must not keep the key alive.
+        if (this.destroyed) store.destroy()
+        else this.indexedDBProvider = store
       })()
     }
 
@@ -635,6 +640,7 @@ export class YSweetProvider {
   }
 
   public destroy() {
+    this.destroyed = true
     if (this.websocket) {
       this.websocket.close()
     }

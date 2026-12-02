@@ -23,6 +23,7 @@ pub const KMS_CIPHERTEXT_DIR: &str = "/etc/secrets/kms";
 pub const KMS_ENCRYPTED_KEYS: &[&str] = &[
     "Y_SWEET_AUTH",
     "Y_SWEET_SERVER_TOKEN",
+    "Y_SWEET_S2S_KEY",
     "Y_SWEET_WS_GRANT_PRIVATE_KEY",
 ];
 

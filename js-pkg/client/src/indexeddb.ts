@@ -1,9 +1,8 @@
 import { Doc } from 'yjs'
 import * as Y from 'yjs'
-import { getOrCreateKey } from './keystore'
 import { decryptData, encryptData } from './encryption'
 
-const DB_PREFIX = 'y-sweet-'
+const DB_PREFIX = 'y-sweet-v2-'
 const OBJECT_STORE_NAME = 'updates'
 
 /**
@@ -30,12 +29,13 @@ function openIndexedDB(name: string): Promise<IDBDatabase> {
   })
 }
 
-export async function createIndexedDBProvider(doc: Doc, docId: string): Promise<IndexedDBProvider> {
+export async function createIndexedDBProvider(
+  doc: Doc,
+  docId: string,
+  encryptionKey: CryptoKey,
+): Promise<IndexedDBProvider> {
   const db = await openIndexedDB(DB_PREFIX + docId)
-  const encryptionKey = await getOrCreateKey()
-
-  let provider = new IndexedDBProvider(doc, docId, db, encryptionKey)
-  return provider
+  return new IndexedDBProvider(doc, docId, db, encryptionKey)
 }
 
 export class IndexedDBProvider {

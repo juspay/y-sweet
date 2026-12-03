@@ -10,7 +10,7 @@ import * as Y from 'yjs'
 import { Server, ServerConfiguration } from './server'
 import { waitForProviderSync, waitForProviderSyncChanges } from './util'
 
-// TODO: sockets now refuse signed tokens. Open them with tickets (`ticket: true` on /auth)
+// TODO: sockets now refuse signed tokens. Open them with the single-use tickets /auth returns
 // so the socket tests pass with auth on.
 
 /**
@@ -337,47 +337,6 @@ describe.each(CONFIGURATIONS)(
 
         expect(doc1.getMap('test').get('foo')).toBe('bar') // doc1 should not be updated
       })
-
-      test('Connecting with 0 validForSeconds should fail', async () => {
-        const docResult = await DOCUMENT_MANANGER.createDoc()
-        const conn = await DOCUMENT_MANANGER.getDocConnection(docResult, { validForSeconds: 0 })
-
-        // wait 1 second
-        await new Promise((resolve) => setTimeout(resolve, 1_000))
-
-        try {
-          await conn.getAsUpdate()
-          throw new Error('Expected error')
-        } catch (e) {
-          if (e instanceof YSweetError) {
-            expect(e.cause.code).toBe('InvalidAuthProvided')
-          } else {
-            throw e
-          }
-        }
-      })
-
-      test('Connecting with 5 validForSeconds should work briefly', async () => {
-        const docResult = await DOCUMENT_MANANGER.createDoc()
-        const conn = await DOCUMENT_MANANGER.getDocConnection(docResult, { validForSeconds: 5 })
-
-        const update = await conn.getAsUpdate()
-        expect(update).toBeDefined()
-
-        // wait 8 seconds
-        await new Promise((resolve) => setTimeout(resolve, 8_000))
-
-        try {
-          await conn.getAsUpdate()
-          throw new Error('Expected error')
-        } catch (e) {
-          if (e instanceof YSweetError) {
-            expect(e.cause.code).toBe('InvalidAuthProvided')
-          } else {
-            throw e
-          }
-        }
-      }, 10_000)
     }
   },
 )

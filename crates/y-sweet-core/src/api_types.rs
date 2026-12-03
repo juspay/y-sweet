@@ -26,14 +26,9 @@ pub struct AuthDocRequest {
     pub authorization: Authorization,
     #[serde(rename = "userId")]
     pub user_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "validForSeconds")]
-    pub valid_for_seconds: Option<u64>,
-    /// Return a single-use WebSocket ticket instead of a signed token.
+    /// The caller's auth session, so `/internal/close-sessions` can close its sockets.
     #[serde(default)]
-    pub ticket: bool,
-    /// The socket key from the encryption service, encrypted to y-sweet's grant public key.
-    #[serde(default, rename = "wsKey")]
-    pub ws_key: Option<String>,
+    pub sid: Option<String>,
 }
 
 impl Default for AuthDocRequest {
@@ -41,9 +36,7 @@ impl Default for AuthDocRequest {
         Self {
             authorization: Authorization::Full,
             user_id: None,
-            valid_for_seconds: None,
-            ticket: false,
-            ws_key: None,
+            sid: None,
         }
     }
 }
@@ -69,10 +62,6 @@ pub struct ClientToken {
     /// The authorization level of the client.
     #[serde(rename = "authorization")]
     pub authorization: Authorization,
-
-    /// The ticket opens a socket whose frames are encrypted under the key in `wsKey`.
-    #[serde(rename = "wsEncrypted", default)]
-    pub ws_encrypted: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -101,11 +90,9 @@ mod test {
     use super::*;
 
     #[test]
-    fn test_auth_doc_request_without_ticket() {
+    fn test_auth_doc_request_ignores_unknown_fields() {
         let req: AuthDocRequest =
-            serde_json::from_str(r#"{"userId":"u1","validForSeconds":60}"#).unwrap();
-        assert!(!req.ticket);
-        let req: AuthDocRequest = serde_json::from_str(r#"{"userId":"u1","ticket":true}"#).unwrap();
-        assert!(req.ticket);
+            serde_json::from_str(r#"{"userId":"u1","ticket":true,"validForSeconds":60}"#).unwrap();
+        assert_eq!(req.user_id.as_deref(), Some("u1"));
     }
 }

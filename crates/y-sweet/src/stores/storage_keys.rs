@@ -1,15 +1,15 @@
-//! Per-doc storage keys, issued through the backend.
+//! Per-doc storage keys, pushed by the backend.
 //!
-//! Y-Sweet never talks to the encryption service directly. It asks the
-//! backend's `POST /internal/ysweet/storage-key` (server-token auth) for a
-//! doc's key, which comes back sealed to Y-Sweet's public key (`doc_keys`), so
-//! the backend relaying it cannot read it. Key material must never be logged.
+//! Y-Sweet never asks for a key. The backend sends a doc's key on its own calls in the
+//! `x-ysweet-doc-key` header, sealed to Y-Sweet's public key (`doc_keys`), so the backend
+//! relaying it cannot read it. Key material must never be logged.
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+use dashmap::DashMap;
 use serde::Deserialize;
-use std::time::Duration;
+use y_sweet_core::store::{Result, StoreError};
 
-const STORAGE_KEY_PATH: &str = "/internal/ysweet/storage-key";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DOC_KEY_HEADER: &str = "x-ysweet-doc-key";
 
 /// A doc's key together with its wrapped form (`enc-wdek`).
 #[derive(Clone, PartialEq, Eq)]
@@ -24,80 +24,77 @@ impl std::fmt::Debug for DocKey {
     }
 }
 
+/// The `x-ysweet-doc-key` value: base64 of `{"wrappedKey":"...","grant":"..."}`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SealedResponse {
-    wrapped_key: Option<String>,
-    grant: Option<String>,
+pub struct SealedDocKey {
+    pub wrapped_key: String,
+    pub grant: String,
 }
 
-/// Errors deliberately carry no key material.
-#[derive(Debug, thiserror::Error)]
-pub enum StorageKeyError {
-    #[error("storage-key request failed: {0}")]
-    Request(String),
-    #[error("storage-key endpoint returned status {0}")]
-    Status(u16),
-    #[error("storage-key response was malformed: {0}")]
-    Malformed(&'static str),
+impl SealedDocKey {
+    pub fn from_header(value: &str) -> Option<Self> {
+        let raw = STANDARD.decode(value.trim()).ok()?;
+        let key: Self = serde_json::from_slice(&raw).ok()?;
+        (!key.wrapped_key.is_empty() && !key.grant.is_empty()).then_some(key)
+    }
 }
 
-pub struct StorageKeyProvider {
-    client: reqwest::Client,
-    url: String,
-    server_token: String,
+/// Keys of loaded docs. No time or size eviction: a socket can keep a doc loaded for days
+/// without a backend call, and its checkpoints still need the key. The server drops a doc's
+/// key when it unloads the doc.
+#[derive(Default)]
+pub struct DocKeys(DashMap<String, DocKey>);
+
+fn invalid(doc_id: &str, msg: &str) -> StoreError {
+    StoreError::InvalidKey(format!("doc {doc_id}: {msg}"))
 }
 
-impl StorageKeyProvider {
-    pub fn new(backend_url: &str, server_token: String) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
-        Ok(Self {
-            client,
-            url: format!("{}{}", backend_url.trim_end_matches('/'), STORAGE_KEY_PATH),
-            server_token,
-        })
+impl DocKeys {
+    /// `stored` is the `enc-wdek` of the doc's object, if any. A key for another stored key is
+    /// refused. A doc with no stored key takes the pushed one.
+    pub fn accept(&self, doc_id: &str, key: DocKey, stored: Option<&str>) -> Result<()> {
+        if stored.is_some_and(|s| s != key.wrapped_key) {
+            return Err(invalid(
+                doc_id,
+                "the pushed key is not the doc's stored key",
+            ));
+        }
+        self.0.insert(doc_id.to_string(), key);
+        Ok(())
     }
 
-    /// `doc_id`'s key, sealed to y-sweet's public key by the encryption service: the backend
-    /// relays it and cannot read it. The backend finds the key from the doc's object (a new key
-    /// for a doc that has none). `(wrapped_key, grant)`.
-    pub async fn sealed(&self, doc_id: &str) -> Result<(String, String), StorageKeyError> {
-        let resp: SealedResponse = self
-            .post(serde_json::json!({ "docId": doc_id }))
-            .await?;
-        match (resp.wrapped_key, resp.grant) {
-            (Some(w), Some(g)) if !w.is_empty() && !g.is_empty() => Ok((w, g)),
-            _ => Err(StorageKeyError::Malformed("missing wrappedKey or grant")),
+    /// The key for an object stored under `stored`. Fails closed without one.
+    pub fn for_read(&self, doc_id: &str, stored: &str) -> Result<DocKey> {
+        match self.0.get(doc_id) {
+            Some(k) if k.wrapped_key == stored => Ok(k.clone()),
+            Some(_) => Err(invalid(doc_id, "the held key is not the doc's stored key")),
+            None => Err(invalid(doc_id, "no key was pushed for this doc")),
         }
     }
 
-    async fn post<T: serde::de::DeserializeOwned>(
-        &self,
-        body: serde_json::Value,
-    ) -> Result<T, StorageKeyError> {
-        let resp = self
-            .client
-            .post(&self.url)
-            .bearer_auth(&self.server_token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| StorageKeyError::Request(e.without_url().to_string()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(StorageKeyError::Status(status.as_u16()));
-        }
-        resp.json::<T>()
-            .await
-            .map_err(|_| StorageKeyError::Malformed("invalid JSON body"))
+    pub fn for_write(&self, doc_id: &str) -> Result<DocKey> {
+        self.0
+            .get(doc_id)
+            .map(|k| k.clone())
+            .ok_or_else(|| invalid(doc_id, "refusing unencrypted write: no key was pushed"))
+    }
+
+    pub fn forget(&self, doc_id: &str) {
+        self.0.remove(doc_id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn k(w: &str) -> DocKey {
+        DocKey {
+            key: [1u8; 32],
+            wrapped_key: w.to_string(),
+        }
+    }
 
     #[test]
     fn debug_does_not_leak_key() {
@@ -111,8 +108,60 @@ mod tests {
     }
 
     #[test]
-    fn url_joins_without_double_slash() {
-        let p = StorageKeyProvider::new("http://backend:3000/", "t".to_string()).unwrap();
-        assert_eq!(p.url, "http://backend:3000/internal/ysweet/storage-key");
+    fn header_parses() {
+        let v = STANDARD.encode(r#"{"wrappedKey":"w","grant":"g"}"#);
+        let key = SealedDocKey::from_header(&v).unwrap();
+        assert_eq!((key.wrapped_key.as_str(), key.grant.as_str()), ("w", "g"));
+        for bad in [
+            "not base64!".to_string(),
+            STANDARD.encode("{}"),
+            STANDARD.encode(r#"{"wrappedKey":"","grant":"g"}"#),
+            STANDARD.encode("[]"),
+        ] {
+            assert!(SealedDocKey::from_header(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn pushed_key_reads_and_writes() {
+        let keys = DocKeys::default();
+        keys.accept("d", k("w1"), Some("w1")).unwrap();
+        assert_eq!(keys.for_read("d", "w1").unwrap(), k("w1"));
+        assert_eq!(keys.for_write("d").unwrap(), k("w1"));
+    }
+
+    #[test]
+    fn new_doc_takes_pushed_key() {
+        let keys = DocKeys::default();
+        keys.accept("d", k("fresh"), None).unwrap();
+        assert_eq!(keys.for_write("d").unwrap(), k("fresh"));
+    }
+
+    #[test]
+    fn missing_key_fails_closed() {
+        let keys = DocKeys::default();
+        assert!(matches!(
+            keys.for_read("d", "w1"),
+            Err(StoreError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            keys.for_write("d"),
+            Err(StoreError::InvalidKey(_))
+        ));
+        keys.accept("d", k("w1"), None).unwrap();
+        keys.forget("d");
+        assert!(keys.for_write("d").is_err());
+    }
+
+    #[test]
+    fn mismatched_key_refused() {
+        let keys = DocKeys::default();
+        keys.accept("d", k("w1"), Some("w1")).unwrap();
+        assert!(matches!(
+            keys.accept("d", k("w2"), Some("w1")),
+            Err(StoreError::InvalidKey(_))
+        ));
+        assert_eq!(keys.for_write("d").unwrap(), k("w1"));
+        assert!(keys.for_read("d", "w2").is_err());
     }
 }

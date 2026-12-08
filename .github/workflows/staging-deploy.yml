@@ -10,6 +10,9 @@ on: workflow_dispatch
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   staging-deploy:
     runs-on: ubuntu-latest-16-cores
@@ -18,8 +21,10 @@ jobs:
         working-directory: ./crates/y-sweet-worker
 
     steps:
-    - uses: actions/checkout@v3
-    - uses: Swatinem/rust-cache@v2
+    - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
+      with:
+        persist-credentials: false
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         cache-on-failure: "true"
         # y-sweet-worker is excluded from the outer Cargo "workspace"
@@ -29,7 +34,7 @@ jobs:
         workspaces: "crates -> target\ncrates/y-sweet-worker -> target"
 
     - name: Use Node.js
-      uses: actions/setup-node@v3
+      uses: actions/setup-node@3235b876344d2a9aa001b8d1453c930bba69e610 # v3.9.1
       with:
         node-version: 19
     - run: npm ci

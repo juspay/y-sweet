@@ -223,13 +223,8 @@ export type YDocProviderProps = {
   /** Whether to show the debugger link. Defaults to true. */
   showDebuggerLink?: boolean
 
-  /**
-   * Whether to enable offline support. Document state will be stored on the client side for offline use
-   * and faster startup times.
-   *
-   * Defaults to `true`.
-   */
-  offlineSupport?: boolean
+  /** Document state is stored locally (AES-GCM under this key) for offline use and faster re-opens. */
+  offlineSupport?: { key: CryptoKey }
 
   /**
    * Whether to warn when closing tab with unsynchronized changes.

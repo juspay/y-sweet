@@ -40,7 +40,4 @@ export type AuthDocRequest = {
 
   /** A user ID to associate with the token. Not currently used. */
   userId?: string
-
-  /** The number of seconds the token should be valid for. */
-  validForSeconds?: number
 }

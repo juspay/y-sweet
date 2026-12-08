@@ -1,13 +1,11 @@
+use super::doc_keys::DocGrantKey;
 use super::doc_keys::{doc_key_from_grant, is_encrypted_doc, open_doc, seal_doc};
-use super::storage_keys::{DocKey, StorageKeyProvider};
-use crate::ws_crypto::WsGrantKey;
+use super::storage_keys::{DocKey, DocKeys};
 use async_trait::async_trait;
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::model::Object;
 use google_cloud_storage::model_ext::KeyAes256;
-use moka::future::Cache;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use y_sweet_core::store::{Result, Store, StoreError};
 
 /// Object metadata written alongside every encrypted doc, matching the
@@ -21,13 +19,6 @@ const ENC_VERSION: &str = "1";
 const ENC_VERSION_LOCAL: &str = "3";
 
 const DOC_KEY_SUFFIX: &str = "/data.ysweet";
-
-/// Docs are unloaded by GC without the store being told, so cached keys
-/// expire after this long without a read or write. Active docs touch their
-/// entry on every checkpoint. Long enough for a doc left open but idle: the
-/// backend hands out a doc's key only around an open.
-const KEY_CACHE_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
-const KEY_CACHE_MAX_ENTRIES: u64 = 10_000;
 
 fn bucket_resource(bucket: &str) -> String {
     format!("projects/_/buckets/{}", bucket)
@@ -105,18 +96,15 @@ fn encryption_error(op: &str, doc_id: &str, err: impl std::fmt::Display) -> Stor
 
 #[derive(Clone, Default)]
 pub struct GcsOptions {
-    /// When set, every doc is encrypted here (`enc-v: 3`) with a per-doc key the backend relays
-    /// sealed to the grant key (the canvas socket grant key).
-    pub encryption: Option<(Arc<StorageKeyProvider>, Arc<WsGrantKey>)>,
+    /// When set, every doc is encrypted here (`enc-v: 3`) with a per-doc key the backend pushes
+    /// sealed to the grant key.
+    pub encryption: Option<Arc<DocGrantKey>>,
 }
 
 struct Encryption {
-    provider: Arc<StorageKeyProvider>,
-    /// Opens the doc keys the backend relays.
-    grant_key: Arc<WsGrantKey>,
-    /// `doc_id -> key`. Only holds keys for objects that are (or are about to
-    /// be) written encrypted; never for an unencrypted object.
-    keys: Cache<String, DocKey>,
+    /// Opens the doc keys the backend pushes.
+    grant_key: Arc<DocGrantKey>,
+    keys: DocKeys,
 }
 
 pub struct GcsStore {
@@ -140,13 +128,9 @@ impl GcsStore {
     ) -> anyhow::Result<Self> {
         let storage = Storage::builder().build().await?;
         let control = StorageControl::builder().build().await?;
-        let encryption = options.encryption.map(|(provider, grant_key)| Encryption {
-            provider,
+        let encryption = options.encryption.map(|grant_key| Encryption {
             grant_key,
-            keys: Cache::builder()
-                .max_capacity(KEY_CACHE_MAX_ENTRIES)
-                .time_to_idle(KEY_CACHE_IDLE)
-                .build(),
+            keys: DocKeys::default(),
         });
         Ok(GcsStore {
             storage,
@@ -216,8 +200,7 @@ impl GcsStore {
             return Ok(None);
         };
         let Some(wrapped_key) = wrapped_key_of(&object) else {
-            // Legacy unencrypted doc: read as-is. It gets a new key, and is
-            // rewritten encrypted, on its first write.
+            // Legacy unencrypted doc: read as-is. Its first write encrypts it with the pushed key.
             return self
                 .read_all(object_key, None, Some(object.generation))
                 .await;
@@ -225,80 +208,27 @@ impl GcsStore {
         let doc_id = doc_id_from_key(key).ok_or_else(|| {
             StoreError::ConnectionError(format!("cannot derive doc id from key {}", key))
         })?;
-        let doc_key = self.unwrap_key(enc, doc_id, wrapped_key).await?;
-        if enc_version_of(&object) == Some(ENC_VERSION_LOCAL) {
+        let doc_key = enc.keys.for_read(doc_id, wrapped_key)?;
+        let plain = if enc_version_of(&object) == Some(ENC_VERSION_LOCAL) {
             let Some(sealed) = self
                 .read_all(object_key, None, Some(object.generation))
                 .await?
             else {
                 return Ok(None);
             };
-            let plain = open_doc(&doc_key.key, doc_id, &sealed)
-                .map_err(|e| encryption_error("decrypt doc", doc_id, e))?;
-            enc.keys.insert(doc_id.to_string(), doc_key).await;
-            return Ok(Some(plain));
-        }
-        let aes = aes_key(&doc_key.key)?;
-        enc.keys.insert(doc_id.to_string(), doc_key).await;
-        self.read_all(object_key, Some(aes), Some(object.generation))
-            .await
-    }
-
-    async fn unwrap_key(
-        &self,
-        enc: &Encryption,
-        doc_id: &str,
-        wrapped_key: &str,
-    ) -> Result<DocKey> {
-        let (sealed_wrapped_key, grant) = enc
-            .provider
-            .sealed(doc_id)
-            .await
-            .map_err(|e| encryption_error("unwrap storage key", doc_id, e))?;
-        // The key the backend found must be the one stored beside the doc.
-        if sealed_wrapped_key != wrapped_key {
-            return Err(encryption_error(
-                "unwrap storage key",
-                doc_id,
-                "the backend's key is not the doc's stored key",
-            ));
-        }
-        let key = doc_key_from_grant(&enc.grant_key, &grant, doc_id, wrapped_key)
-            .map_err(|e| encryption_error("unwrap storage key", doc_id, e))?;
-        Ok(DocKey {
-            key,
-            wrapped_key: wrapped_key.to_string(),
-        })
-    }
-
-    /// Returns the key to write `doc_id` with: the cached one, else the one
-    /// already on the object, else a newly generated one. Errors rather than
-    /// ever falling back to an unencrypted write.
-    async fn key_for_write(
-        &self,
-        enc: &Encryption,
-        doc_id: &str,
-        object_key: &str,
-    ) -> Result<DocKey> {
-        if let Some(doc_key) = enc.keys.get(doc_id).await {
-            return Ok(doc_key);
-        }
-        let existing = self.object_metadata(object_key).await?;
-        let doc_key = match existing.as_ref().and_then(wrapped_key_of) {
-            Some(wrapped_key) => self.unwrap_key(enc, doc_id, wrapped_key).await?,
-            None => {
-                let (wrapped_key, grant) = enc
-                    .provider
-                    .sealed(doc_id)
-                    .await
-                    .map_err(|e| encryption_error("generate storage key", doc_id, e))?;
-                let key = doc_key_from_grant(&enc.grant_key, &grant, doc_id, &wrapped_key)
-                    .map_err(|e| encryption_error("generate storage key", doc_id, e))?;
-                DocKey { key, wrapped_key }
-            }
+            open_doc(&doc_key.key, doc_id, &sealed)
+                .map_err(|e| encryption_error("decrypt doc", doc_id, e))?
+        } else {
+            let aes = aes_key(&doc_key.key)?;
+            let Some(plain) = self
+                .read_all(object_key, Some(aes), Some(object.generation))
+                .await?
+            else {
+                return Ok(None);
+            };
+            plain
         };
-        enc.keys.insert(doc_id.to_string(), doc_key.clone()).await;
-        Ok(doc_key)
+        Ok(Some(plain))
     }
 
     async fn init_inner(&self) -> Result<()> {
@@ -362,7 +292,7 @@ impl Store for GcsStore {
                         key
                     ))
                 })?;
-                let doc_key = self.key_for_write(enc, doc_id, &object_key).await?;
+                let doc_key = enc.keys.for_write(doc_id)?;
                 // Encrypted here: GCS stores only ciphertext and never sees the key.
                 let sealed = seal_doc(&doc_key.key, doc_id, &value)
                     .map_err(|e| encryption_error("encrypt doc", doc_id, e))?;
@@ -393,7 +323,7 @@ impl Store for GcsStore {
     async fn remove(&self, key: &str) -> Result<()> {
         self.init_inner().await?;
         if let (Some(enc), Some(doc_id)) = (&self.encryption, doc_id_from_key(key)) {
-            enc.keys.invalidate(doc_id).await;
+            enc.keys.forget(doc_id);
         }
         let key = prefixed_key(&self.prefix, key);
         match self
@@ -414,6 +344,42 @@ impl Store for GcsStore {
         self.init_inner().await?;
         let key = prefixed_key(&self.prefix, key);
         Ok(self.object_metadata(&key).await?.is_some())
+    }
+
+    async fn push_doc_key(&self, doc_id: &str, wrapped_key: &str, grant: &str) -> Result<()> {
+        let Some(enc) = &self.encryption else {
+            return Ok(());
+        };
+        if enc.keys.refresh(doc_id, wrapped_key, grant) {
+            return Ok(());
+        }
+        let key = doc_key_from_grant(&enc.grant_key, grant, doc_id, wrapped_key)
+            .map_err(|e| StoreError::InvalidKey(format!("doc {doc_id}: {e}")))?;
+        self.init_inner().await?;
+        let object_key = prefixed_key(&self.prefix, &format!("{doc_id}{DOC_KEY_SUFFIX}"));
+        let object = self.object_metadata(&object_key).await?;
+        let key = DocKey {
+            key,
+            wrapped_key: wrapped_key.to_string(),
+        };
+        enc.keys
+            .accept(doc_id, key, grant, object.as_ref().and_then(wrapped_key_of))
+    }
+
+    fn needs_doc_key(&self, doc_id: &str) -> bool {
+        self.encryption.as_ref().is_some_and(|enc| !enc.keys.holds(doc_id))
+    }
+
+    fn claim_doc_key(&self, doc_id: &str) {
+        if let Some(enc) = &self.encryption {
+            enc.keys.claim(doc_id);
+        }
+    }
+
+    fn release_doc_key(&self, doc_id: &str, loaded_at: std::time::Instant) {
+        if let Some(enc) = &self.encryption {
+            enc.keys.release(doc_id, loaded_at);
+        }
     }
 }
 
@@ -513,24 +479,5 @@ mod tests {
 
         let plain = Object::new().set_metadata([(META_ENC_VERSION, ENC_VERSION)]);
         assert_eq!(wrapped_key_of(&plain), None);
-    }
-
-    #[tokio::test]
-    async fn key_cache_is_bounded_and_invalidates() {
-        let cache: Cache<String, DocKey> = Cache::builder().max_capacity(2).build();
-        let k = |w: &str| DocKey {
-            key: [1u8; 32],
-            wrapped_key: w.to_string(),
-        };
-        cache.insert("a".into(), k("wa")).await;
-        assert_eq!(cache.get("a").await.unwrap().wrapped_key, "wa");
-        cache.invalidate("a").await;
-        assert!(cache.get("a").await.is_none());
-
-        for i in 0..10 {
-            cache.insert(i.to_string(), k("w")).await;
-        }
-        cache.run_pending_tasks().await;
-        assert!(cache.entry_count() <= 2);
     }
 }

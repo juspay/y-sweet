@@ -4634,7 +4634,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "aws-config",
- "aws-lc-rs",
  "aws-sdk-s3",
  "axum",
  "axum-extra",

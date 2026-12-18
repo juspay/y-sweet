@@ -435,7 +435,7 @@ async fn main() -> Result<()> {
             }
         }
         ServSubcommand::GenWsKey => {
-            let (private_key, public_key) = y_sweet::stores::doc_keys::DocGrantKey::generate()?;
+            let (private_key, public_key) = xyne_doc_crypto::generate_grant_key()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(

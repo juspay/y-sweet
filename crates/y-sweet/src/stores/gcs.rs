@@ -1,11 +1,9 @@
-use super::doc_keys::DocGrantKey;
-use super::doc_keys::{doc_key_from_grant, is_encrypted_doc, open_doc, seal_doc};
-use super::storage_keys::{DocKey, DocKeys};
 use async_trait::async_trait;
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::model::Object;
 use google_cloud_storage::model_ext::KeyAes256;
 use std::sync::{Arc, OnceLock};
+use xyne_doc_crypto::{is_encrypted_doc, DocCryptoError, DocEncryption};
 use y_sweet_core::store::{Result, Store, StoreError};
 
 /// Object metadata written alongside every encrypted doc, matching the
@@ -15,7 +13,7 @@ const META_WRAPPED_KEY: &str = "enc-wdek";
 /// A doc GCS holds under a CSEK, from before Y-Sweet encrypted docs itself; read only.
 #[cfg(test)]
 const ENC_VERSION: &str = "1";
-/// A doc encrypted by Y-Sweet itself with its per-doc key (`doc_keys`); no CSEK.
+/// A doc encrypted by Y-Sweet itself with its per-doc key (`xyne_doc_crypto`); no CSEK.
 const ENC_VERSION_LOCAL: &str = "3";
 
 const DOC_KEY_SUFFIX: &str = "/data.ysweet";
@@ -94,17 +92,16 @@ fn encryption_error(op: &str, doc_id: &str, err: impl std::fmt::Display) -> Stor
     StoreError::ConnectionError(format!("{} for doc {}: {}", op, doc_id, err))
 }
 
+/// A missing, mismatched or unopenable doc key: the caller's fault, so a 400 on a push.
+fn key_error(doc_id: &str, err: DocCryptoError) -> StoreError {
+    StoreError::InvalidKey(format!("doc {doc_id}: {err}"))
+}
+
 #[derive(Clone, Default)]
 pub struct GcsOptions {
     /// When set, every doc is encrypted here (`enc-v: 3`) with a per-doc key the backend pushes
     /// sealed to the grant key.
-    pub encryption: Option<Arc<DocGrantKey>>,
-}
-
-struct Encryption {
-    /// Opens the doc keys the backend pushes.
-    grant_key: Arc<DocGrantKey>,
-    keys: DocKeys,
+    pub encryption: Option<Arc<DocEncryption>>,
 }
 
 pub struct GcsStore {
@@ -113,7 +110,7 @@ pub struct GcsStore {
     bucket: String,
     prefix: Option<String>,
     bucket_checked: OnceLock<()>,
-    encryption: Option<Encryption>,
+    encryption: Option<Arc<DocEncryption>>,
 }
 
 impl GcsStore {
@@ -128,17 +125,13 @@ impl GcsStore {
     ) -> anyhow::Result<Self> {
         let storage = Storage::builder().build().await?;
         let control = StorageControl::builder().build().await?;
-        let encryption = options.encryption.map(|grant_key| Encryption {
-            grant_key,
-            keys: DocKeys::default(),
-        });
         Ok(GcsStore {
             storage,
             control,
             bucket,
             prefix,
             bucket_checked: OnceLock::new(),
-            encryption,
+            encryption: options.encryption,
         })
     }
 
@@ -192,7 +185,7 @@ impl GcsStore {
 
     async fn get_encrypted(
         &self,
-        enc: &Encryption,
+        enc: &DocEncryption,
         key: &str,
         object_key: &str,
     ) -> Result<Option<Vec<u8>>> {
@@ -208,7 +201,9 @@ impl GcsStore {
         let doc_id = doc_id_from_key(key).ok_or_else(|| {
             StoreError::ConnectionError(format!("cannot derive doc id from key {}", key))
         })?;
-        let doc_key = enc.keys.for_read(doc_id, wrapped_key)?;
+        let doc_key = enc
+            .for_read(doc_id, wrapped_key)
+            .map_err(|e| key_error(doc_id, e))?;
         let plain = if enc_version_of(&object) == Some(ENC_VERSION_LOCAL) {
             let Some(sealed) = self
                 .read_all(object_key, None, Some(object.generation))
@@ -216,7 +211,7 @@ impl GcsStore {
             else {
                 return Ok(None);
             };
-            open_doc(&doc_key.key, doc_id, &sealed)
+            enc.open(&doc_key, doc_id, &sealed)
                 .map_err(|e| encryption_error("decrypt doc", doc_id, e))?
         } else {
             let aes = aes_key(&doc_key.key)?;
@@ -292,9 +287,10 @@ impl Store for GcsStore {
                         key
                     ))
                 })?;
-                let doc_key = enc.keys.for_write(doc_id)?;
+                let doc_key = enc.for_write(doc_id).map_err(|e| key_error(doc_id, e))?;
                 // Encrypted here: GCS stores only ciphertext and never sees the key.
-                let sealed = seal_doc(&doc_key.key, doc_id, &value)
+                let sealed = enc
+                    .seal(&doc_key, doc_id, &value)
                     .map_err(|e| encryption_error("encrypt doc", doc_id, e))?;
                 self.storage
                     .write_object(
@@ -323,7 +319,7 @@ impl Store for GcsStore {
     async fn remove(&self, key: &str) -> Result<()> {
         self.init_inner().await?;
         if let (Some(enc), Some(doc_id)) = (&self.encryption, doc_id_from_key(key)) {
-            enc.keys.forget(doc_id);
+            enc.forget(doc_id);
         }
         let key = prefixed_key(&self.prefix, key);
         match self
@@ -350,35 +346,34 @@ impl Store for GcsStore {
         let Some(enc) = &self.encryption else {
             return Ok(());
         };
-        if enc.keys.refresh(doc_id, wrapped_key, grant) {
+        if enc.refresh(doc_id, wrapped_key, grant) {
             return Ok(());
         }
-        let key = doc_key_from_grant(&enc.grant_key, grant, doc_id, wrapped_key)
-            .map_err(|e| StoreError::InvalidKey(format!("doc {doc_id}: {e}")))?;
+        let key = enc
+            .open_grant(grant, doc_id, wrapped_key)
+            .map_err(|e| key_error(doc_id, e))?;
         self.init_inner().await?;
         let object_key = prefixed_key(&self.prefix, &format!("{doc_id}{DOC_KEY_SUFFIX}"));
         let object = self.object_metadata(&object_key).await?;
-        let key = DocKey {
-            key,
-            wrapped_key: wrapped_key.to_string(),
-        };
-        enc.keys
-            .accept(doc_id, key, grant, object.as_ref().and_then(wrapped_key_of))
+        enc.accept(doc_id, key, grant, object.as_ref().and_then(wrapped_key_of))
+            .map_err(|e| key_error(doc_id, e))
     }
 
     fn needs_doc_key(&self, doc_id: &str) -> bool {
-        self.encryption.as_ref().is_some_and(|enc| !enc.keys.holds(doc_id))
+        self.encryption
+            .as_ref()
+            .is_some_and(|enc| !enc.holds(doc_id))
     }
 
     fn claim_doc_key(&self, doc_id: &str) {
         if let Some(enc) = &self.encryption {
-            enc.keys.claim(doc_id);
+            enc.claim(doc_id);
         }
     }
 
     fn release_doc_key(&self, doc_id: &str, loaded_at: std::time::Instant) {
         if let Some(enc) = &self.encryption {
-            enc.keys.release(doc_id, loaded_at);
+            enc.release(doc_id, loaded_at);
         }
     }
 }

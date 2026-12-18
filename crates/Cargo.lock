@@ -4621,6 +4621,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "dashmap",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -4633,7 +4634,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "aws-config",
- "aws-lc-rs",
  "aws-sdk-s3",
  "axum",
  "axum-extra",

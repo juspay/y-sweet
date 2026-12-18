@@ -1,13 +1,12 @@
-pub mod doc_keys;
 pub mod filesystem;
 pub mod gcs;
 pub mod s3;
 pub mod storage_keys;
 
 use anyhow::Context;
-use doc_keys::DocGrantKey;
 use gcs::GcsOptions;
 use std::sync::Arc;
+use xyne_doc_crypto::DocEncryption;
 
 /// Builds GCS store options from the encryption-related settings. Fails if encryption is
 /// requested without the grant key that opens pushed doc keys, so Y-Sweet never starts up
@@ -25,10 +24,10 @@ pub fn gcs_options(store_encryption: bool, grant_key: Option<&str>) -> anyhow::R
     let raw = grant_key.filter(|k| !k.is_empty()).ok_or_else(|| {
         anyhow::anyhow!("Y_SWEET_STORE_ENCRYPTION requires Y_SWEET_WS_GRANT_PRIVATE_KEY to be set")
     })?;
-    let grant_key =
-        Arc::new(DocGrantKey::from_base64(raw).context("Invalid Y_SWEET_WS_GRANT_PRIVATE_KEY")?);
+    let encryption =
+        DocEncryption::from_grant_key(raw).context("Invalid Y_SWEET_WS_GRANT_PRIVATE_KEY")?;
     Ok(GcsOptions {
-        encryption: Some(grant_key),
+        encryption: Some(Arc::new(encryption)),
     })
 }
 
@@ -157,16 +156,17 @@ mod tests {
 
     #[test]
     fn encryption_requires_grant_key() {
-        let key = Some(doc_keys::test::private_key());
         let mode = true;
         if !xyne_doc_crypto::AVAILABLE {
-            assert!(gcs_options(mode, key).is_err());
+            assert!(xyne_doc_crypto::generate_grant_key().is_err());
+            assert!(gcs_options(mode, Some("any")).is_err());
             return;
         }
+        let (key, _) = xyne_doc_crypto::generate_grant_key().unwrap();
         assert!(gcs_options(mode, None).is_err());
         assert!(gcs_options(mode, Some("")).is_err());
         assert!(gcs_options(mode, Some("not-a-key")).is_err());
-        assert!(gcs_options(mode, key).unwrap().encryption.is_some());
+        assert!(gcs_options(mode, Some(&key)).unwrap().encryption.is_some());
     }
 
     #[test]

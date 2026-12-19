@@ -24,11 +24,9 @@ RUN mkdir -p /data
 # not link it). :nonroot runs as UID/GID 65532. Kept on the same Debian release
 # as the builder, and on trixie rather than bookworm: the bookworm base carries
 # fixed-upstream HIGHs in libc6 and libssl3 that distroless has not picked up.
-# NOTE: no shell means shell-based healthchecks don't work; use an HTTP probe.
-# The default CMD is `serve-doc`, whose router (Server::single_doc_routes) only
-# serves /ws/:doc_id, /as-update and /update -- GET /ready is a 404 there and
-# only exists under `serve` (Server::routes). Probe GET /as-update for
-# serve-doc, GET /ready for serve.
+# NOTE: no shell means shell-based healthchecks don't work; probe GET /ready
+# over HTTP instead. It is served by both `serve` and the default `serve-doc`
+# (do not probe /as-update: it encodes the entire document per request).
 # For a debug shell, temporarily use :debug-nonroot.
 FROM gcr.io/distroless/cc-debian13:nonroot
 

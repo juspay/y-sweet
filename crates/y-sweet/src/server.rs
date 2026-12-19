@@ -659,6 +659,11 @@ impl Server {
     pub fn single_doc_routes(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/ws/:doc_id", get(handle_socket_upgrade_single))
+            // Also served here, not just in `routes`, so the container has a
+            // cheap health probe. The alternative on this router is /as-update,
+            // which calls get_or_create_doc and encodes the whole document --
+            // far too expensive to hit every few seconds from a kubelet.
+            .route("/ready", get(ready))
             .route("/as-update", get(get_doc_as_update_single))
             .route("/update", post(update_doc_single))
             .with_state(self.clone())

@@ -30,6 +30,15 @@ tracing = "0.1.37"
 yrs = { version = "0.19.1" }
 yrs-kvstore = "0.3.0"
 
+# rusty-s3 0.12 signs with jiff, whose Timestamp::now() panics outright on
+# wasm32-unknown-unknown unless jiff's `js` feature is on -- and S3Store is
+# reachable from y-sweet-worker (ServerContext::new). Route that through
+# rusty-s3's own `wasm_bindgen` feature (= jiff/js) rather than depending on
+# jiff directly, so the jiff version stays rusty-s3's business. Target-gated so
+# native builds don't pull in js-sys/wasm-bindgen.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rusty-s3 = { version = "0.12.0", features = ["wasm_bindgen"] }
+
 [dev-dependencies]
 tokio = { version = "1.29.1", features = ["macros", "rt-multi-thread"] }
 dashmap = "6.0.1"

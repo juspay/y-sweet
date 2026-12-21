@@ -15,7 +15,8 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "requests~=2.32.2",
+    # >=2.33 for PYSEC-2026-2275 (insecure temp file reuse in extract_zipped_paths).
+    "requests>=2.33,<3",
     "pycrdt>=0.9.11,<0.13.0",
 ]
 requires-python = ">=3.12"

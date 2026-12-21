@@ -21,15 +21,23 @@ data-encoding = "2.4.0"
 getrandom = { version = "0.2.10", features = ["js"] }
 rand = "0.8.5"
 reqwest = { version = "0.12.5", default-features = false, features = ["rustls-tls-webpki-roots"] }
-rusty-s3 = "0.5.0"
+rusty-s3 = "0.12.0"
 serde = { version = "1.0.173", features = ["derive"] }
 serde_json = "1.0.103"
 sha2 = "0.10.7"
 thiserror = "1.0.44"
-time = { version = "0.3.25", features = ["wasm-bindgen"] }
 tracing = "0.1.37"
 yrs = { version = "0.19.1" }
 yrs-kvstore = "0.3.0"
+
+# rusty-s3 0.12 signs with jiff, whose Timestamp::now() panics outright on
+# wasm32-unknown-unknown unless jiff's `js` feature is on -- and S3Store is
+# reachable from y-sweet-worker (ServerContext::new). Route that through
+# rusty-s3's own `wasm_bindgen` feature (= jiff/js) rather than depending on
+# jiff directly, so the jiff version stays rusty-s3's business. Target-gated so
+# native builds don't pull in js-sys/wasm-bindgen.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rusty-s3 = { version = "0.12.0", features = ["wasm_bindgen"] }
 
 [dev-dependencies]
 tokio = { version = "1.29.1", features = ["macros", "rt-multi-thread"] }

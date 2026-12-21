@@ -34,7 +34,9 @@ nanoid = "0.4.0"
 reqwest = { version = "0.12.5", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 serde = { version = "1.0.171", features = ["derive"] }
 serde_json = "1.0.103"
-tokio = { version = "1.29.1", features = ["macros", "rt-multi-thread", "signal"] }
+# io-std/io-util are used directly by `convert-from-update` (tokio::io::stdin + AsyncReadExt);
+# declare them rather than relying on another crate in the tree enabling them.
+tokio = { version = "1.29.1", features = ["macros", "rt-multi-thread", "signal", "io-std", "io-util"] }
 tokio-stream = "0.1.14"
 thiserror = "1.0.44"
 tokio-util = { version = "0.7.11", features = ["rt"] }
@@ -50,4 +52,4 @@ yrs-kvstore = "0.3.0"
 
 [dev-dependencies]
 http = "1.1.0"
-tokio-tungstenite = "0.21"
+tokio-tungstenite = "0.24"

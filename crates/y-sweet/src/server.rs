@@ -41,7 +41,6 @@ use y_sweet_core::{
         validate_doc_name, AuthDocRequest, Authorization, ClientToken, DocCreationRequest,
         NewDocResponse,
     },
-    auth::Authenticator,
     doc_connection::DocConnection,
     doc_sync::DocWithSyncKv,
     store::{Store, StoreError},
@@ -92,12 +91,6 @@ struct Ticket {
 #[derive(Clone)]
 struct VerifiedIdentity(Authorization, Option<String>, Option<String>, Option<std::time::Instant>);
 
-fn current_time_epoch_millis() -> u64 {
-    let now = std::time::SystemTime::now();
-    let duration_since_epoch = now.duration_since(std::time::UNIX_EPOCH).unwrap();
-    duration_since_epoch.as_millis() as u64
-}
-
 #[derive(Debug)]
 pub struct AppError(StatusCode, anyhow::Error);
 impl std::error::Error for AppError {}
@@ -138,7 +131,6 @@ pub struct Server {
     doc_worker_tracker: TaskTracker,
     store: Option<Arc<Box<dyn Store>>>,
     checkpoint_freq: Duration,
-    authenticator: Option<Authenticator>,
     url_prefix: Option<Url>,
     path_prefix: Option<String>,
     cancellation_token: CancellationToken,
@@ -150,13 +142,9 @@ pub struct Server {
     skip_gc: bool,
     metrics: Metrics,
     backend_url: Option<String>,
-    /// Shared secret sent as `Authorization: Bearer <token>` on every call to
-    /// the backend's `/api/ysweet/validate`, so the backend can confirm the
-    /// caller is actually y-sweet and not just anyone hitting that route.
-    server_token: Option<String>,
-    /// Checks the backend's signed requests; replaces the server token.
+    /// Checks the backend's signed requests. Without it they are all refused.
     backend_verifier: Option<BackendVerifier>,
-    /// Signs the calls to the backend; replaces `server_token`.
+    /// Signs the calls to the backend, so it can tell that y-sweet is the caller.
     signer: Option<Signer>,
     http_client: reqwest::Client,
     validate_poll_every: Duration,
@@ -176,7 +164,6 @@ impl Server {
     pub async fn new(
         store: Option<Box<dyn Store>>,
         checkpoint_freq: Duration,
-        authenticator: Option<Authenticator>,
         url_prefix: Option<Url>,
         path_prefix: Option<String>,
         cancellation_token: CancellationToken,
@@ -184,7 +171,6 @@ impl Server {
         max_body_size: Option<usize>,
         skip_gc: bool,
         backend_url: Option<String>,
-        server_token: Option<String>,
         validate_poll_every: Duration,
         validate_retry_attempts: u32,
         validate_retry_delay: Duration,
@@ -201,7 +187,6 @@ impl Server {
             doc_worker_tracker: TaskTracker::new(),
             store: store.map(Arc::new),
             checkpoint_freq,
-            authenticator,
             url_prefix,
             path_prefix: path_prefix
                 .map(normalize_path_prefix)
@@ -212,7 +197,6 @@ impl Server {
             skip_gc,
             metrics,
             backend_url,
-            server_token,
             backend_verifier: None,
             signer: None,
             http_client: reqwest::Client::new(),
@@ -239,7 +223,7 @@ impl Server {
         })
     }
 
-    /// Signed requests both ways (service_auth.rs). While the old tokens are also set, either works.
+    /// Signed requests both ways (service_auth.rs).
     pub fn with_service_auth(
         mut self,
         backend_verifier: Option<BackendVerifier>,
@@ -250,27 +234,19 @@ impl Server {
         self
     }
 
-    /// Whether the backend sent this request: its signed assertion, or the old server token.
+    /// Whether the backend signed this request.
     /// `uri` is the requested one: the backend signed the whole path, prefix included.
     async fn is_backend(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
-        if let Some(verifier) = &self.backend_verifier {
-            match verifier.verify(headers, method, uri).await {
-                Ok(()) => return true,
-                Err("missing") => {}
-                Err(reason) => {
-                    tracing::warn!(reason, path = %uri.path(), "Service assertion refused")
-                }
+        let Some(verifier) = &self.backend_verifier else {
+            return false;
+        };
+        match verifier.verify(headers, method, uri).await {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::warn!(reason, path = %uri.path(), "Service assertion refused");
+                false
             }
         }
-        bearer_token(headers).is_some_and(|t| self.is_server_token(t))
-    }
-
-    /// Without `Y_SWEET_AUTH` no token is a server token.
-    fn is_server_token(&self, token: &str) -> bool {
-        self.authenticator.as_ref().is_some_and(|auth| {
-            auth.verify_server_token(token, current_time_epoch_millis())
-                .is_ok()
-        })
     }
 
     async fn close_sessions(&self, sids: &[String], doc_ids: &[String]) {
@@ -316,9 +292,6 @@ impl Server {
             "userId": user_id,
             "authorization": authorization,
         }));
-        if let Some(token) = &self.server_token {
-            req = req.bearer_auth(token);
-        }
         if let Some(signer) = &self.signer {
             let assertion = Url::parse(&url)
                 .map_err(anyhow::Error::from)
@@ -1403,8 +1376,20 @@ mod test {
     use crate::service_auth::test::{backend_assertion, key_pair};
     use y_sweet_core::api_types::Authorization;
 
-    fn server_token(server: &Server) -> String {
-        server.authenticator.as_ref().unwrap().server_token()
+    /// The backend's key pair in these tests.
+    fn backend() -> &'static (Signer, String) {
+        static KEYS: std::sync::OnceLock<(Signer, String)> = std::sync::OnceLock::new();
+        KEYS.get_or_init(|| key_pair("spaces-ysweet-1"))
+    }
+
+    fn backend_verifier() -> Option<BackendVerifier> {
+        Some(BackendVerifier::from_json(&backend().1).unwrap())
+    }
+
+    /// The backend's assertion for one request to `url`.
+    fn signed(method: &str, url: &str) -> String {
+        let path = Url::parse(url).unwrap().path().to_string();
+        backend_assertion(&backend().0, method, &path, json!({}))
     }
 
     #[tokio::test]
@@ -1412,14 +1397,12 @@ mod test {
         let server_state = Server::new(
             None,
             Duration::from_secs(60),
-            Some(Authenticator::gen_key().unwrap()),
             None,
             None,
             CancellationToken::new(),
             true,
             None,
             false,
-            None,
             None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
@@ -1458,14 +1441,12 @@ mod test {
         let server_state = Server::new(
             None,
             Duration::from_secs(60),
-            Some(Authenticator::gen_key().unwrap()),
             Some(prefix),
             None,
             CancellationToken::new(),
             true,
             None,
             false,
-            None,
             None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
@@ -1503,14 +1484,12 @@ mod test {
         let server_state = Server::new(
             None,
             Duration::from_secs(60),
-            Some(Authenticator::gen_key().unwrap()),
             Some(prefix),
             None,
             CancellationToken::new(),
             true,
             None,
             false,
-            None,
             None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
@@ -1562,13 +1541,11 @@ mod test {
                 None,
                 Duration::from_secs(60),
                 None,
-                None,
                 Some(p.to_string()),
                 CancellationToken::new(),
                 true,
                 None,
                 false,
-                None,
                 None,
                 DEFAULT_VALIDATE_POLL_EVERY,
                 DEFAULT_VALIDATE_RETRY_ATTEMPTS,
@@ -1586,13 +1563,11 @@ mod test {
             None,
             Duration::from_secs(60),
             None,
-            None,
             Some("ysweet/".to_string()),
             CancellationToken::new(),
             true,
             None,
             false,
-            None,
             None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
@@ -1607,14 +1582,12 @@ mod test {
         let server = Server::new(
             None,
             Duration::from_secs(60),
-            Some(Authenticator::gen_key().unwrap()),
             None,
             None,
             CancellationToken::new(),
             true,
             None,
             false,
-            None,
             None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
@@ -1630,7 +1603,7 @@ mod test {
         auth_request(server, doc_id).await.unwrap().0.token.unwrap()
     }
 
-    /// Authenticated with a signed server token.
+    /// As the backend asks for a ticket.
     async fn auth_request(
         server: &Arc<Server>,
         doc_id: &str,
@@ -1764,7 +1737,6 @@ mod test {
         let server = Server::new(
             None,
             Duration::from_secs(60),
-            Some(Authenticator::gen_key().unwrap()),
             None,
             None,
             CancellationToken::new(),
@@ -1772,13 +1744,13 @@ mod test {
             None,
             false,
             Some(backend_url),
-            None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
             DEFAULT_VALIDATE_RETRY_DELAY,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .with_service_auth(backend_verifier(), None);
         let doc_id = server.create_doc().await.unwrap();
         let server = Arc::new(server);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1820,7 +1792,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_close_sessions_route_needs_server_token() {
+    async fn test_close_sessions_route_needs_the_backend() {
         let (_server, _doc_id, url) = served().await;
         let base = url.replace("ws://", "http://");
         let route = format!(
@@ -1858,7 +1830,7 @@ mod test {
         .await
     }
 
-    /// A ticket the way the backend asks for one: with a server token.
+    /// A ticket the way the backend asks for one.
     async fn server_ticket(server: &Arc<Server>, doc_id: &str, sid: Option<&str>) -> String {
         let token = server_auth(
             server,
@@ -1882,16 +1854,12 @@ mod test {
 
     #[tokio::test]
     async fn test_backend_only_routes_need_the_backend() {
-        let (server, doc_id, url) = served().await;
+        let (_server, doc_id, url) = served().await;
         let base = http_base(&url);
         let client = reqwest::Client::new();
-        let auth = server.authenticator.as_ref().unwrap();
-        let doc_token = auth.gen_doc_token(
-            "d1",
-            None,
-            Authorization::Full,
-            y_sweet_core::auth::ExpirationTimeEpochMillis::max(),
-        );
+        let old_token = y_sweet_core::auth::Authenticator::gen_key()
+            .unwrap()
+            .server_token();
         let paths = [
             "/check_store".to_string(),
             "/doc/new".to_string(),
@@ -1899,28 +1867,31 @@ mod test {
             "/internal/close-sessions".to_string(),
         ];
         for path in &paths {
-            let call = |token: Option<&str>| {
-                let req = client
-                    .post(format!("{base}{path}"))
-                    .json(&json!({ "userId": "u1" }));
-                match token {
-                    Some(t) => req.bearer_auth(t).send(),
-                    None => req.send(),
-                }
-            };
-            for wrong in [Some(doc_token.as_str()), Some("wrong"), None] {
-                let status = call(wrong).await.unwrap().status();
+            let url = format!("{base}{path}");
+            let req = || client.post(&url).json(&json!({ "userId": "u1" }));
+            for wrong in [
+                req(),
+                req().bearer_auth(&old_token),
+                req().header(SERVICE_ASSERTION_HEADER, "wrong"),
+                req().header(SERVICE_ASSERTION_HEADER, signed("POST", &base)),
+            ] {
+                let status = wrong.send().await.unwrap().status();
                 assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{path}");
             }
-            let ok = call(Some(&auth.server_token())).await.unwrap().status();
+            let ok = req()
+                .header(SERVICE_ASSERTION_HEADER, signed("POST", &url))
+                .send()
+                .await
+                .unwrap()
+                .status();
             assert!(ok.is_success(), "{path}: {ok}");
         }
     }
 
-    /// Without `Y_SWEET_AUTH`: only signed requests open the backend's routes.
+    /// Only signed requests open the backend's routes.
     #[tokio::test]
-    async fn test_signed_requests_without_a_server_token() {
-        let (backend_key, keys) = key_pair("spaces-1");
+    async fn test_signed_requests() {
+        let (backend_key, keys) = key_pair("spaces-ysweet-1");
         let (own_key, _) = key_pair("ysweet-1");
         // The backend's side: it keeps the headers of the last access check.
         let seen: Arc<RwLock<Option<HeaderMap>>> = Default::default();
@@ -1940,14 +1911,12 @@ mod test {
             None,
             Duration::from_secs(60),
             None,
-            None,
             Some("/ysweet".to_string()),
             CancellationToken::new(),
             true,
             None,
             false,
             Some(backend_url),
-            None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
             DEFAULT_VALIDATE_RETRY_DELAY,
@@ -2029,11 +1998,10 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_server_token_on_as_update_and_update_only() {
+    async fn test_backend_on_as_update_and_update() {
         let (server, doc_id, url) = served().await;
         let base = http_base(&url);
         let client = reqwest::Client::new();
-        let token = server_token(&server);
 
         let doc = yrs::Doc::new();
         let text = doc.get_or_insert_text("t");
@@ -2045,17 +2013,19 @@ mod test {
             &yrs::Transact::transact(&doc),
             &yrs::StateVector::default(),
         );
+        let update_url = format!("{base}/d/{doc_id}/update");
+        let as_update_url = format!("{base}/d/{doc_id}/as-update");
         let res = client
-            .post(format!("{base}/d/{doc_id}/update"))
-            .bearer_auth(&token)
+            .post(&update_url)
+            .header(SERVICE_ASSERTION_HEADER, signed("POST", &update_url))
             .body(update)
             .send()
             .await
             .unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::OK);
         let res = client
-            .get(format!("{base}/d/{doc_id}/as-update"))
-            .bearer_auth(&token)
+            .get(&as_update_url)
+            .header(SERVICE_ASSERTION_HEADER, signed("GET", &as_update_url))
             .send()
             .await
             .unwrap();
@@ -2063,7 +2033,7 @@ mod test {
         let body = res.bytes().await.unwrap();
         assert!(body.windows(6).any(|w| w == b"hi-api"));
 
-        // Without a server token, every route but /ready and the ticket socket answers 401.
+        // Unsigned, every route but /ready and the ticket socket answers 401.
         for (method, path) in [
             ("GET", format!("/d/{doc_id}/as-update")),
             ("POST", format!("/d/{doc_id}/update")),
@@ -2096,14 +2066,18 @@ mod test {
         let ready = client.get(format!("{base}/ready")).send().await.unwrap();
         assert_eq!(ready.status(), reqwest::StatusCode::OK);
 
-        // A server token never opens a socket.
+        // The backend's assertion never opens a socket.
         let mut req =
             tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
                 url.as_str(),
             )
             .unwrap();
-        req.headers_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        req.headers_mut().insert(
+            SERVICE_ASSERTION_HEADER,
+            signed("GET", &url.replace("ws://", "http://"))
+                .parse()
+                .unwrap(),
+        );
         assert!(tokio_tungstenite::connect_async(req).await.is_err());
     }
 
@@ -2146,9 +2120,10 @@ mod test {
         )
         .await;
 
+        let close_url = format!("{}/internal/close-sessions", http_base(&url_a));
         let res = reqwest::Client::new()
-            .post(format!("{}/internal/close-sessions", http_base(&url_a)))
-            .bearer_auth(server_token(&server))
+            .post(&close_url)
+            .header(SERVICE_ASSERTION_HEADER, signed("POST", &close_url))
             .json(&serde_json::json!({ "docIds": [doc_a] }))
             .send()
             .await
@@ -2246,7 +2221,6 @@ mod test {
         let server = Server::new(
             Some(Box::new(log.clone())),
             checkpoint,
-            Some(Authenticator::gen_key().unwrap()),
             None,
             None,
             CancellationToken::new(),
@@ -2254,13 +2228,13 @@ mod test {
             None,
             false,
             None,
-            None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
             DEFAULT_VALIDATE_RETRY_DELAY,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .with_service_auth(backend_verifier(), None);
         (Arc::new(server), log)
     }
 
@@ -2297,9 +2271,10 @@ mod test {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(server.clone().serve_internal(listener, false, routes));
+        let url = format!("{base}/d/d1/as-update");
         let res = reqwest::Client::new()
-            .get(format!("{base}/d/d1/as-update"))
-            .bearer_auth(server_token(&server))
+            .get(&url)
+            .header(SERVICE_ASSERTION_HEADER, signed("GET", &url))
             .headers(doc_key_headers("w2"))
             .send()
             .await

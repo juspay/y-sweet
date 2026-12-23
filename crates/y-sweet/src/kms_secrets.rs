@@ -21,8 +21,6 @@ pub const KMS_CIPHERTEXT_DIR: &str = "/etc/secrets/kms";
 
 /// Env vars that hold KMS ciphertext whenever `SECRETS_KMS_KEY_NAME` is set.
 pub const KMS_ENCRYPTED_KEYS: &[&str] = &[
-    "Y_SWEET_AUTH",
-    "Y_SWEET_SERVER_TOKEN",
     "Y_SWEET_SERVICE_PRIVATE_KEY",
     "Y_SWEET_WS_GRANT_PRIVATE_KEY",
 ];
@@ -134,7 +132,7 @@ mod tests {
 
     #[test]
     fn key_names() {
-        assert!(is_key_name("Y_SWEET_AUTH"));
+        assert!(is_key_name("Y_SWEET_SERVICE_PRIVATE_KEY"));
         assert!(is_key_name("A1"));
         assert!(!is_key_name("..data"));
         assert!(!is_key_name("..2026_10_30_12_00_00.123"));
@@ -152,8 +150,8 @@ mod tests {
     #[test]
     fn dir_reads_named_files_sorted_trimmed() {
         let dir = temp_dir("dir");
-        std::fs::write(dir.join("Y_SWEET_SERVER_TOKEN"), "  c2VydmVy\n").unwrap();
-        std::fs::write(dir.join("Y_SWEET_AUTH"), "YXV0aA==\n").unwrap();
+        std::fs::write(dir.join("Y_SWEET_WS_GRANT_PRIVATE_KEY"), "  c2VydmVy\n").unwrap();
+        std::fs::write(dir.join("Y_SWEET_SERVICE_PRIVATE_KEY"), "YXV0aA==\n").unwrap();
         std::fs::write(dir.join("EMPTY"), "\n").unwrap();
         std::fs::write(dir.join("..data"), "x").unwrap();
         let got = read_ciphertexts_from_dir(&dir).unwrap().unwrap();
@@ -161,8 +159,14 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("Y_SWEET_AUTH".to_string(), "YXV0aA==".to_string()),
-                ("Y_SWEET_SERVER_TOKEN".to_string(), "c2VydmVy".to_string()),
+                (
+                    "Y_SWEET_SERVICE_PRIVATE_KEY".to_string(),
+                    "YXV0aA==".to_string()
+                ),
+                (
+                    "Y_SWEET_WS_GRANT_PRIVATE_KEY".to_string(),
+                    "c2VydmVy".to_string()
+                ),
             ]
         );
     }
@@ -170,12 +174,15 @@ mod tests {
     #[test]
     fn dir_wins_over_env() {
         let dir = temp_dir("wins");
-        std::fs::write(dir.join("Y_SWEET_AUTH"), "ZmlsZQ==").unwrap();
+        std::fs::write(dir.join("Y_SWEET_SERVICE_PRIVATE_KEY"), "ZmlsZQ==").unwrap();
         let got = read_ciphertexts(&dir, |_| Some("ZW52".to_string())).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             got,
-            vec![("Y_SWEET_AUTH".to_string(), "ZmlsZQ==".to_string())]
+            vec![(
+                "Y_SWEET_SERVICE_PRIVATE_KEY".to_string(),
+                "ZmlsZQ==".to_string()
+            )]
         );
     }
 
@@ -183,11 +190,17 @@ mod tests {
     fn env_fallback_only_listed_keys() {
         let dir = std::env::temp_dir().join("y-sweet-kms-no-dir");
         let got = read_ciphertexts(&dir, |k| match k {
-            "Y_SWEET_AUTH" => Some("YQ==".to_string()),
-            "Y_SWEET_SERVER_TOKEN" => Some(String::new()),
+            "Y_SWEET_SERVICE_PRIVATE_KEY" => Some("YQ==".to_string()),
+            "Y_SWEET_WS_GRANT_PRIVATE_KEY" => Some(String::new()),
             _ => None,
         })
         .unwrap();
-        assert_eq!(got, vec![("Y_SWEET_AUTH".to_string(), "YQ==".to_string())]);
+        assert_eq!(
+            got,
+            vec![(
+                "Y_SWEET_SERVICE_PRIVATE_KEY".to_string(),
+                "YQ==".to_string()
+            )]
+        );
     }
 }

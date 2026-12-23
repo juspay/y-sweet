@@ -10,7 +10,7 @@ use aws_lc_rs::{
     digest::{digest, SHA256},
     rand::SystemRandom,
     signature::{
-        EcdsaKeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
+        EcdsaKeyPair, ParsedPublicKey, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
     },
 };
 use axum::http::{HeaderMap, Method, Uri};
@@ -35,12 +35,6 @@ const MAX_LIFETIME_SECONDS: i64 = 120;
 const CLOCK_SKEW_SECONDS: i64 = 30;
 /// Longer than any assertion stays valid (lifetime plus the skew on both ends).
 const SEEN_TTL: Duration = Duration::from_secs(240);
-
-/// DER of a P-256 SubjectPublicKeyInfo up to its 65-byte uncompressed point.
-const P256_SPKI_PREFIX: [u8; 26] = [
-    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-];
 
 #[derive(Deserialize)]
 struct Header {
@@ -90,8 +84,7 @@ fn sha256_hex(value: &str) -> String {
 
 /// Checks that a call came from the backend.
 pub struct BackendVerifier {
-    /// `kid -> P-256 point`.
-    keys: HashMap<String, Vec<u8>>,
+    keys: HashMap<String, ParsedPublicKey>,
     seen: Cache<String, ()>,
 }
 
@@ -103,12 +96,10 @@ impl BackendVerifier {
         let mut keys = HashMap::new();
         for (kid, pem) in pems {
             let der = pem_der(&pem, "PUBLIC KEY").with_context(|| format!("key {kid}"))?;
-            match der.strip_prefix(&P256_SPKI_PREFIX) {
-                Some(point) if point.len() == 65 && point[0] == 0x04 => {
-                    keys.insert(kid, point.to_vec());
-                }
-                _ => bail!("key {kid}: must be an EC P-256 public key"),
-            }
+            let Ok(key) = ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &der) else {
+                bail!("key {kid}: must be an EC P-256 public key");
+            };
+            keys.insert(kid, key);
         }
         Ok(Self {
             keys,
@@ -153,8 +144,7 @@ impl BackendVerifier {
         let signature = URL_SAFE_NO_PAD
             .decode(signature)
             .map_err(|_| "bad-signature")?;
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key)
-            .verify(signed.as_bytes(), &signature)
+        key.verify_sig(signed.as_bytes(), &signature)
             .map_err(|_| "bad-signature")?;
 
         let claims: Claims = decode(payload).ok_or("malformed")?;
@@ -227,7 +217,10 @@ impl Signer {
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
-    use aws_lc_rs::signature::KeyPair;
+    use aws_lc_rs::{
+        encoding::{AsDer, PublicKeyX509Der},
+        signature::KeyPair,
+    };
     use serde_json::Value;
 
     fn pem(label: &str, der: &[u8]) -> String {
@@ -243,9 +236,8 @@ pub(crate) mod test {
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
                 .unwrap();
         let signer = Signer::from_pem(&pem("PRIVATE KEY", pkcs8.as_ref()), kid).unwrap();
-        let mut spki = P256_SPKI_PREFIX.to_vec();
-        spki.extend_from_slice(signer.key.public_key().as_ref());
-        let map = json!({ kid: pem("PUBLIC KEY", &spki) }).to_string();
+        let spki: PublicKeyX509Der = signer.key.public_key().as_der().unwrap();
+        let map = json!({ kid: pem("PUBLIC KEY", spki.as_ref()) }).to_string();
         (signer, map)
     }
 
@@ -359,6 +351,17 @@ pub(crate) mod test {
         }
         let rsa = json!({ "k": pem("PUBLIC KEY", &[0u8; 91]) }).to_string();
         assert!(BackendVerifier::from_json(&rsa).is_err());
+        // The right shape, but the point is not on the curve.
+        let mut spki = key_pair("a")
+            .0
+            .key
+            .public_key()
+            .as_der()
+            .map(|d: PublicKeyX509Der| d.as_ref().to_vec())
+            .unwrap();
+        *spki.last_mut().unwrap() ^= 1;
+        let off_curve = json!({ "a": pem("PUBLIC KEY", &spki) }).to_string();
+        assert!(BackendVerifier::from_json(&off_curve).is_err());
         assert!(Signer::from_pem("nope", "ysweet-1").is_err());
     }
 }

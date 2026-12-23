@@ -14,13 +14,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::metadata::LevelFilter;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use url::Url;
-use y_sweet::cli::{print_auth_message, print_server_url};
+use y_sweet::cli::print_server_url;
 use y_sweet::kms_secrets::load_kms_secrets;
+use y_sweet::service_auth::{BackendVerifier, Signer};
 use y_sweet::stores::filesystem::FileSystemStore;
 use y_sweet::stores::gcs::{GcsOptions, GcsStore};
 use y_sweet::stores::s3::{S3Store, S3StoreConfig};
 use y_sweet::stores::{gcs_options, parse_store_target, target_from_bucket_env, StoreTarget};
-use y_sweet_core::{auth::Authenticator, store::Store};
+use y_sweet_core::store::Store;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -65,26 +66,29 @@ enum ServSubcommand {
         #[clap(long, default_value = "10", env = "Y_SWEET_CHECKPOINT_FREQ_SECONDS")]
         checkpoint_freq_seconds: u64,
 
-        #[clap(long, env = "Y_SWEET_AUTH")]
-        auth: Option<String>,
-
-        /// Read the auth key from this file instead of Y_SWEET_AUTH (e.g. a mounted Secret).
-        #[clap(long, env = "Y_SWEET_AUTH_FILE", conflicts_with = "auth")]
-        auth_file: Option<PathBuf>,
-
         #[clap(long, env = "Y_SWEET_BACKEND_URL")]
         backend_url: Option<String>,
 
-        #[clap(long, env = "Y_SWEET_SERVER_TOKEN")]
-        server_token: Option<String>,
+        /// The backend's public keys, `{"<kid>":"<SPKI PEM>"}`, which check its signed
+        /// requests (`x-service-assertion`). Without them the backend's routes answer 401.
+        #[clap(long, env = "Y_SWEET_BACKEND_PUBLIC_KEYS")]
+        backend_public_keys: Option<String>,
 
-        /// Read the server token from this file instead of Y_SWEET_SERVER_TOKEN.
+        /// y-sweet's own EC P-256 private key (PKCS#8 PEM), which signs its calls to the backend.
+        #[clap(long, env = "Y_SWEET_SERVICE_PRIVATE_KEY", hide_env_values = true)]
+        service_private_key: Option<String>,
+
+        /// Read Y_SWEET_SERVICE_PRIVATE_KEY from this file.
         #[clap(
             long,
-            env = "Y_SWEET_SERVER_TOKEN_FILE",
-            conflicts_with = "server_token"
+            env = "Y_SWEET_SERVICE_PRIVATE_KEY_FILE",
+            conflicts_with = "service_private_key"
         )]
-        server_token_file: Option<PathBuf>,
+        service_private_key_file: Option<PathBuf>,
+
+        /// The key id the backend knows that key by.
+        #[clap(long, default_value = "ysweet-1", env = "Y_SWEET_SERVICE_KEY_ID")]
+        service_key_id: String,
 
         #[clap(long, default_value = "10", env = "Y_SWEET_VALIDATE_POLL_SECONDS")]
         validate_poll_seconds: u64,
@@ -134,11 +138,6 @@ enum ServSubcommand {
 
         #[clap(flatten)]
         gcs: GcsArgs,
-    },
-
-    GenAuth {
-        #[clap(long)]
-        json: bool,
     },
 
     /// Print a new grant key pair: the private key for Y_SWEET_WS_GRANT_PRIVATE_KEY, the
@@ -308,11 +307,11 @@ async fn main() -> Result<()> {
             host,
             checkpoint_freq_seconds,
             store,
-            auth,
-            auth_file,
             backend_url,
-            server_token,
-            server_token_file,
+            backend_public_keys,
+            service_private_key,
+            service_private_key_file,
+            service_key_id,
             validate_poll_seconds,
             validate_retry_attempts,
             validate_retry_delay_ms,
@@ -329,13 +328,32 @@ async fn main() -> Result<()> {
             gcs,
         } => {
             let kms = load_kms_secrets().await?;
-            let auth = &resolve_secret(&kms, "Y_SWEET_AUTH", auth, auth_file)?;
-            let server_token = &resolve_secret(
+            let backend_verifier = backend_public_keys
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .map(BackendVerifier::from_json)
+                .transpose()
+                .context("Y_SWEET_BACKEND_PUBLIC_KEYS")?;
+            let signer = resolve_secret(
                 &kms,
-                "Y_SWEET_SERVER_TOKEN",
-                server_token,
-                server_token_file,
-            )?;
+                "Y_SWEET_SERVICE_PRIVATE_KEY",
+                service_private_key,
+                service_private_key_file,
+            )?
+            .filter(|k| !k.is_empty())
+            .map(|k| Signer::from_pem(&k, service_key_id))
+            .transpose()
+            .context("Y_SWEET_SERVICE_PRIVATE_KEY")?;
+            if backend_verifier.is_none() {
+                tracing::warn!(
+                    "Y_SWEET_BACKEND_PUBLIC_KEYS is not set. The backend's requests will be refused."
+                );
+            }
+            if backend_url.is_some() && signer.is_none() {
+                tracing::warn!(
+                    "Y_SWEET_SERVICE_PRIVATE_KEY is not set. The backend will refuse the access checks."
+                );
+            }
             let ws_grant_key_b64 = resolve_secret(
                 &kms,
                 "Y_SWEET_WS_GRANT_PRIVATE_KEY",
@@ -349,13 +367,6 @@ async fn main() -> Result<()> {
                 otel_service_name,
                 std::time::Duration::from_secs(*otel_push_interval_secs),
             );
-            let auth = if let Some(auth) = auth {
-                Some(Authenticator::new(auth)?)
-            } else {
-                tracing::warn!("No auth key set. Only use this for local development!");
-                None
-            };
-
             let addr = SocketAddr::new(
                 host.unwrap_or(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
                 *port,
@@ -377,7 +388,7 @@ async fn main() -> Result<()> {
             };
 
             if !prod {
-                print_server_url(auth.as_ref(), url_prefix.as_ref(), addr);
+                print_server_url(url_prefix.as_ref(), addr);
             }
 
             let token = CancellationToken::new();
@@ -385,7 +396,6 @@ async fn main() -> Result<()> {
             let server = y_sweet::server::Server::new(
                 store,
                 std::time::Duration::from_secs(*checkpoint_freq_seconds),
-                auth,
                 url_prefix.clone(),
                 path_prefix.clone(),
                 token.clone(),
@@ -393,12 +403,12 @@ async fn main() -> Result<()> {
                 *max_body_size,
                 *skip_gc,
                 backend_url.clone(),
-                server_token.clone(),
                 std::time::Duration::from_secs(*validate_poll_seconds),
                 *validate_retry_attempts,
                 std::time::Duration::from_millis(*validate_retry_delay_ms),
             )
-            .await?;
+            .await?
+            .with_service_auth(backend_verifier, signer);
 
             let prod = *prod;
             let handle = tokio::spawn(async move {
@@ -419,20 +429,6 @@ async fn main() -> Result<()> {
                 tracing::error!(?e, "Error shutting down OTel meter provider");
             }
             tracing::info!("Server shut down.");
-        }
-        ServSubcommand::GenAuth { json } => {
-            let auth = Authenticator::gen_key()?;
-
-            if *json {
-                let result = json!({
-                    "private_key": auth.private_key(),
-                    "server_token": auth.server_token(),
-                });
-
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                print_auth_message(&auth);
-            }
         }
         ServSubcommand::GenWsKey => {
             let (private_key, public_key) = xyne_doc_crypto::generate_grant_key()?;
@@ -517,7 +513,6 @@ async fn main() -> Result<()> {
             let server = y_sweet::server::Server::new(
                 store,
                 std::time::Duration::from_secs(*checkpoint_freq_seconds),
-                None, // No authenticator
                 None, // No URL prefix
                 None, // No path prefix
                 cancellation_token.clone(),
@@ -525,7 +520,6 @@ async fn main() -> Result<()> {
                 *max_body_size,
                 *skip_gc,
                 None, // No backend URL in single-doc mode
-                None, // No server token in single-doc mode
                 y_sweet::server::DEFAULT_VALIDATE_POLL_EVERY,
                 y_sweet::server::DEFAULT_VALIDATE_RETRY_ATTEMPTS,
                 y_sweet::server::DEFAULT_VALIDATE_RETRY_DELAY,
@@ -616,24 +610,48 @@ mod tests {
 
     #[test]
     fn resolve_secret_prefers_kms() {
-        let kms = HashMap::from([("Y_SWEET_AUTH".to_string(), "plain".to_string())]);
-        let got = resolve_secret(&kms, "Y_SWEET_AUTH", &Some("ciphertext".into()), &None).unwrap();
+        let kms = HashMap::from([(
+            "Y_SWEET_SERVICE_PRIVATE_KEY".to_string(),
+            "plain".to_string(),
+        )]);
+        let got = resolve_secret(
+            &kms,
+            "Y_SWEET_SERVICE_PRIVATE_KEY",
+            &Some("ciphertext".into()),
+            &None,
+        )
+        .unwrap();
         assert_eq!(got.as_deref(), Some("plain"));
-        let got = resolve_secret(&kms, "Y_SWEET_SERVER_TOKEN", &Some("x".into()), &None).unwrap();
+        let got = resolve_secret(
+            &kms,
+            "Y_SWEET_WS_GRANT_PRIVATE_KEY",
+            &Some("x".into()),
+            &None,
+        )
+        .unwrap();
         assert_eq!(got.as_deref(), Some("x"));
     }
 
     #[test]
     fn resolve_secret_kms_and_file_conflict() {
-        let kms = HashMap::from([("Y_SWEET_AUTH".to_string(), "plain".to_string())]);
+        let kms = HashMap::from([(
+            "Y_SWEET_SERVICE_PRIVATE_KEY".to_string(),
+            "plain".to_string(),
+        )]);
         let file = Some(PathBuf::from("/tmp/x"));
-        assert!(resolve_secret(&kms, "Y_SWEET_AUTH", &None, &file).is_err());
+        assert!(resolve_secret(&kms, "Y_SWEET_SERVICE_PRIVATE_KEY", &None, &file).is_err());
     }
 
     #[test]
     fn inline_and_file_conflict() {
-        let res =
-            Opts::try_parse_from(["y-sweet", "serve", "--auth", "x", "--auth-file", "/tmp/x"]);
+        let res = Opts::try_parse_from([
+            "y-sweet",
+            "serve",
+            "--service-private-key",
+            "x",
+            "--service-private-key-file",
+            "/tmp/x",
+        ]);
         assert!(res.is_err());
     }
 }

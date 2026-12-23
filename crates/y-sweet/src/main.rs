@@ -16,6 +16,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 use url::Url;
 use y_sweet::cli::{print_auth_message, print_server_url};
 use y_sweet::kms_secrets::load_kms_secrets;
+use y_sweet::service_auth::{BackendVerifier, Signer};
 use y_sweet::stores::filesystem::FileSystemStore;
 use y_sweet::stores::gcs::{GcsOptions, GcsStore};
 use y_sweet::stores::s3::{S3Store, S3StoreConfig};
@@ -85,6 +86,27 @@ enum ServSubcommand {
             conflicts_with = "server_token"
         )]
         server_token_file: Option<PathBuf>,
+
+        /// The backend's public keys, `{"<kid>":"<SPKI PEM>"}`: its signed requests
+        /// (`x-service-assertion`) are accepted instead of the server token.
+        #[clap(long, env = "Y_SWEET_BACKEND_PUBLIC_KEYS")]
+        backend_public_keys: Option<String>,
+
+        /// y-sweet's own EC P-256 private key (PKCS#8 PEM), which signs its calls to the backend.
+        #[clap(long, env = "Y_SWEET_SERVICE_PRIVATE_KEY", hide_env_values = true)]
+        service_private_key: Option<String>,
+
+        /// Read Y_SWEET_SERVICE_PRIVATE_KEY from this file.
+        #[clap(
+            long,
+            env = "Y_SWEET_SERVICE_PRIVATE_KEY_FILE",
+            conflicts_with = "service_private_key"
+        )]
+        service_private_key_file: Option<PathBuf>,
+
+        /// The key id the backend knows that key by.
+        #[clap(long, default_value = "ysweet-1", env = "Y_SWEET_SERVICE_KEY_ID")]
+        service_key_id: String,
 
         #[clap(long, default_value = "10", env = "Y_SWEET_VALIDATE_POLL_SECONDS")]
         validate_poll_seconds: u64,
@@ -313,6 +335,10 @@ async fn main() -> Result<()> {
             backend_url,
             server_token,
             server_token_file,
+            backend_public_keys,
+            service_private_key,
+            service_private_key_file,
+            service_key_id,
             validate_poll_seconds,
             validate_retry_attempts,
             validate_retry_delay_ms,
@@ -336,6 +362,27 @@ async fn main() -> Result<()> {
                 server_token,
                 server_token_file,
             )?;
+            let backend_verifier = backend_public_keys
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .map(BackendVerifier::from_json)
+                .transpose()
+                .context("Y_SWEET_BACKEND_PUBLIC_KEYS")?;
+            let signer = resolve_secret(
+                &kms,
+                "Y_SWEET_SERVICE_PRIVATE_KEY",
+                service_private_key,
+                service_private_key_file,
+            )?
+            .filter(|k| !k.is_empty())
+            .map(|k| Signer::from_pem(&k, service_key_id))
+            .transpose()
+            .context("Y_SWEET_SERVICE_PRIVATE_KEY")?;
+            if backend_url.is_some() && server_token.is_none() && signer.is_none() {
+                tracing::warn!(
+                    "Neither Y_SWEET_SERVICE_PRIVATE_KEY nor Y_SWEET_SERVER_TOKEN is set. The backend will refuse the access checks."
+                );
+            }
             let ws_grant_key_b64 = resolve_secret(
                 &kms,
                 "Y_SWEET_WS_GRANT_PRIVATE_KEY",
@@ -352,7 +399,9 @@ async fn main() -> Result<()> {
             let auth = if let Some(auth) = auth {
                 Some(Authenticator::new(auth)?)
             } else {
-                tracing::warn!("No auth key set. Only use this for local development!");
+                if backend_verifier.is_none() {
+                    tracing::warn!("No auth key set. Only use this for local development!");
+                }
                 None
             };
 
@@ -398,7 +447,8 @@ async fn main() -> Result<()> {
                 *validate_retry_attempts,
                 std::time::Duration::from_millis(*validate_retry_delay_ms),
             )
-            .await?;
+            .await?
+            .with_service_auth(backend_verifier, signer);
 
             let prod = *prod;
             let handle = tokio::spawn(async move {

@@ -1,15 +1,16 @@
 use crate::metrics::Metrics;
+use crate::service_auth::{BackendVerifier, Signer, SERVICE_ASSERTION_HEADER};
 use crate::stores::storage_keys::{SealedDocKey, DOC_KEY_HEADER};
 use anyhow::{anyhow, Result};
 use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket},
-        DefaultBodyLimit, Extension, Path, Request, State, WebSocketUpgrade,
+        DefaultBodyLimit, Extension, OriginalUri, Path, Request, State, WebSocketUpgrade,
     },
     http::{
         header::{HeaderMap, HeaderName},
-        StatusCode,
+        Method, StatusCode, Uri,
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -153,6 +154,10 @@ pub struct Server {
     /// the backend's `/api/ysweet/validate`, so the backend can confirm the
     /// caller is actually y-sweet and not just anyone hitting that route.
     server_token: Option<String>,
+    /// Checks the backend's signed requests; replaces the server token.
+    backend_verifier: Option<BackendVerifier>,
+    /// Signs the calls to the backend; replaces `server_token`.
+    signer: Option<Signer>,
     http_client: reqwest::Client,
     validate_poll_every: Duration,
     validate_retry_attempts: u32,
@@ -191,11 +196,6 @@ impl Server {
                 "Y_SWEET_BACKEND_URL is not set. All access-validated requests will be denied."
             );
         }
-        if backend_url.is_some() && server_token.is_none() {
-            tracing::warn!(
-                "Y_SWEET_SERVER_TOKEN is not set. Calls to the backend's validate endpoint will be unauthenticated."
-            );
-        }
         Ok(Self {
             docs,
             doc_worker_tracker: TaskTracker::new(),
@@ -213,6 +213,8 @@ impl Server {
             metrics,
             backend_url,
             server_token,
+            backend_verifier: None,
+            signer: None,
             http_client: reqwest::Client::new(),
             validate_poll_every,
             validate_retry_attempts,
@@ -235,6 +237,32 @@ impl Server {
             conns: DashMap::new(),
             next_conn_id: Default::default(),
         })
+    }
+
+    /// Signed requests both ways (service_auth.rs). While the old tokens are also set, either works.
+    pub fn with_service_auth(
+        mut self,
+        backend_verifier: Option<BackendVerifier>,
+        signer: Option<Signer>,
+    ) -> Self {
+        self.backend_verifier = backend_verifier;
+        self.signer = signer;
+        self
+    }
+
+    /// Whether the backend sent this request: its signed assertion, or the old server token.
+    /// `uri` is the requested one: the backend signed the whole path, prefix included.
+    async fn is_backend(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+        if let Some(verifier) = &self.backend_verifier {
+            match verifier.verify(headers, method, uri).await {
+                Ok(()) => return true,
+                Err("missing") => {}
+                Err(reason) => {
+                    tracing::warn!(reason, path = %uri.path(), "Service assertion refused")
+                }
+            }
+        }
+        bearer_token(headers).is_some_and(|t| self.is_server_token(t))
     }
 
     /// Without `Y_SWEET_AUTH` no token is a server token.
@@ -290,6 +318,15 @@ impl Server {
         }));
         if let Some(token) = &self.server_token {
             req = req.bearer_auth(token);
+        }
+        if let Some(signer) = &self.signer {
+            let assertion = Url::parse(&url)
+                .map_err(anyhow::Error::from)
+                .and_then(|u| signer.assertion("POST", u.path()));
+            match assertion {
+                Ok(assertion) => req = req.header(SERVICE_ASSERTION_HEADER, assertion),
+                Err(e) => tracing::error!(?e, "Failed to sign the access validation call"),
+            }
         }
         match req.send().await {
             Ok(resp) => resp.status().is_success(),
@@ -606,20 +643,6 @@ impl Server {
             })
     }
 
-    pub fn check_auth(
-        &self,
-        auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
-    ) -> Result<(), AppError> {
-        match auth_header {
-            Some(TypedHeader(headers::Authorization(bearer)))
-                if self.is_server_token(bearer.token()) =>
-            {
-                Ok(())
-            }
-            _ => Err(AppError(StatusCode::UNAUTHORIZED, anyhow!("Unauthorized."))),
-        }
-    }
-
     pub async fn redact_error_middleware(req: Request, next: Next) -> impl IntoResponse {
         let resp = next.run(req).await;
         if resp.status().is_server_error() || resp.status().is_client_error() {
@@ -645,13 +668,20 @@ impl Server {
                 validate_user_middleware,
             ));
 
-        Router::new()
-            .route("/ready", get(ready))
+        let backend_only = Router::new()
             .route("/check_store", post(check_store))
             .route("/check_store", get(check_store_deprecated))
             .route("/doc/new", post(new_doc))
             .route("/doc/:doc_id/auth", post(auth_doc))
             .route("/internal/close-sessions", post(close_sessions))
+            .route_layer(middleware::from_fn_with_state(
+                self.clone(),
+                require_backend_middleware,
+            ));
+
+        Router::new()
+            .route("/ready", get(ready))
+            .merge(backend_only)
             .merge(protected)
             .with_state(self.clone())
     }
@@ -1114,12 +1144,7 @@ async fn handle_socket(
     metrics.active_connections.add(-1, &[]);
 }
 
-async fn check_store(
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
-    State(server_state): State<Arc<Server>>,
-) -> Result<Json<Value>, AppError> {
-    server_state.check_auth(auth_header)?;
-
+async fn check_store(State(server_state): State<Arc<Server>>) -> Result<Json<Value>, AppError> {
     if server_state.store.is_none() {
         return Ok(Json(json!({"ok": false, "error": "No store set."})));
     };
@@ -1130,13 +1155,12 @@ async fn check_store(
 }
 
 async fn check_store_deprecated(
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
     State(server_state): State<Arc<Server>>,
 ) -> Result<Json<Value>, AppError> {
     tracing::warn!(
         "GET check_store is deprecated, use POST check_store with an empty body instead."
     );
-    check_store(auth_header, State(server_state)).await
+    check_store(State(server_state)).await
 }
 
 /// Always returns a 200 OK response, as long as we are listening.
@@ -1145,12 +1169,9 @@ async fn ready() -> Result<Json<Value>, AppError> {
 }
 
 async fn new_doc(
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
     State(server_state): State<Arc<Server>>,
     Json(body): Json<DocCreationRequest>,
 ) -> Result<Json<NewDocResponse>, AppError> {
-    server_state.check_auth(auth_header)?;
-
     let doc_id = if let Some(doc_id) = body.doc_id {
         if !validate_doc_name(doc_id.as_str()) {
             Err((StatusCode::BAD_REQUEST, anyhow!("Invalid document name")))?
@@ -1176,15 +1197,12 @@ async fn new_doc(
 }
 
 async fn auth_doc(
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
     TypedHeader(host): TypedHeader<headers::Host>,
     State(server_state): State<Arc<Server>>,
     Path(doc_id): Path<String>,
     headers: HeaderMap,
     body: Option<Json<AuthDocRequest>>,
 ) -> Result<Json<ClientToken>, AppError> {
-    server_state.check_auth(auth_header)?;
-
     let Json(AuthDocRequest {
         authorization,
         user_id,
@@ -1269,23 +1287,45 @@ struct CloseSessionsRequest {
 /// Closes every socket of these auth sessions and refuses their unused tickets. Closes every
 /// socket of these docs and drops their unused tickets; clients reconnect with a new ticket.
 async fn close_sessions(
-    auth_header: Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>>,
     State(server_state): State<Arc<Server>>,
     Json(body): Json<CloseSessionsRequest>,
 ) -> Result<StatusCode, AppError> {
-    server_state.check_auth(auth_header)?;
     server_state.close_sessions(&body.sids, &body.doc_ids).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Runs in front of the routes only the backend calls.
+async fn require_backend_middleware(
+    State(server_state): State<Arc<Server>>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    if !server_state.is_backend(&method, &uri, &headers).await {
+        return Err(AppError(StatusCode::UNAUTHORIZED, anyhow!("Unauthorized.")));
+    }
+    Ok(next.run(req).await)
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+}
+
 /// Runs in front of `as-update`, `update`, and the WebSocket-upgrade routes.
-/// `as-update` and `update` take a signed server token:
-/// the backend checked access before calling.
+/// `as-update` and `update` are the backend's: it checked access before calling.
 /// A socket redeems a ticket, and the Xyne backend confirms its user still has access to this
 /// doc. 401 without a valid key or ticket, 403 if access is denied.
 async fn validate_user_middleware(
     State(server_state): State<Arc<Server>>,
     Path(params): Path<HashMap<String, String>>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
     mut req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
@@ -1296,16 +1336,11 @@ async fn validate_user_middleware(
 
     // Only `/d/:doc_id/ws/:doc_id2` has a second doc id.
     let websocket = params.contains_key("doc_id2");
-    let bearer = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
     if !websocket {
-        if !bearer.is_some_and(|t| server_state.is_server_token(t)) {
+        if !server_state.is_backend(&method, &uri, &headers).await {
             return Err(AppError(StatusCode::UNAUTHORIZED, anyhow!("Unauthorized.")));
         }
-        server_state.push_doc_key(req.headers(), &doc_id).await?;
+        server_state.push_doc_key(&headers, &doc_id).await?;
         req.extensions_mut()
             .insert(VerifiedIdentity(Authorization::Full, None, None, None));
         return Ok(next.run(req).await);
@@ -1343,11 +1378,7 @@ fn extract_request_token(req: &Request) -> Option<String> {
             return Some(v.into_owned());
         }
     }
-    req.headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|s| s.to_string())
+    bearer_token(req.headers()).map(str::to_string)
 }
 
 #[derive(Deserialize)]
@@ -1369,18 +1400,11 @@ fn get_authorization_from_plane_header(headers: HeaderMap) -> Result<Authorizati
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::service_auth::test::{backend_assertion, key_pair};
     use y_sweet_core::api_types::Authorization;
 
     fn server_token(server: &Server) -> String {
         server.authenticator.as_ref().unwrap().server_token()
-    }
-
-    fn server_header(
-        server: &Server,
-    ) -> Option<TypedHeader<headers::Authorization<headers::authorization::Bearer>>> {
-        Some(TypedHeader(
-            headers::Authorization::bearer(&server_token(server)).unwrap(),
-        ))
     }
 
     #[tokio::test]
@@ -1407,7 +1431,6 @@ mod test {
         let doc_id = server_state.create_doc().await.unwrap();
 
         let token = auth_doc(
-            server_header(&server_state),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),
@@ -1454,7 +1477,6 @@ mod test {
         let doc_id = server_state.create_doc().await.unwrap();
 
         let token = auth_doc(
-            server_header(&server_state),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),
@@ -1500,7 +1522,6 @@ mod test {
         let doc_id = server_state.create_doc().await.unwrap();
 
         let token = auth_doc(
-            server_header(&server_state),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),
@@ -1614,11 +1635,7 @@ mod test {
         server: &Arc<Server>,
         doc_id: &str,
     ) -> Result<Json<ClientToken>, AppError> {
-        let server_token = server.authenticator.as_ref().unwrap().server_token();
         auth_doc(
-            Some(TypedHeader(
-                headers::Authorization::bearer(&server_token).unwrap(),
-            )),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),
@@ -1830,7 +1847,6 @@ mod test {
         request: AuthDocRequest,
     ) -> Result<Json<ClientToken>, AppError> {
         auth_doc(
-            server_header(server),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),
@@ -1865,41 +1881,151 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_check_auth() {
-        let (server, _, _) = served().await;
-        let bearer = |t: &str| Some(TypedHeader(headers::Authorization::bearer(t).unwrap()));
+    async fn test_backend_only_routes_need_the_backend() {
+        let (server, doc_id, url) = served().await;
+        let base = http_base(&url);
+        let client = reqwest::Client::new();
         let auth = server.authenticator.as_ref().unwrap();
-        assert!(server.check_auth(bearer(&auth.server_token())).is_ok());
         let doc_token = auth.gen_doc_token(
             "d1",
             None,
             Authorization::Full,
             y_sweet_core::auth::ExpirationTimeEpochMillis::max(),
         );
-        for wrong in [bearer(&doc_token), bearer("wrong"), None] {
-            let err = server.check_auth(wrong).err().unwrap();
-            assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        let paths = [
+            "/check_store".to_string(),
+            "/doc/new".to_string(),
+            format!("/doc/{doc_id}/auth"),
+            "/internal/close-sessions".to_string(),
+        ];
+        for path in &paths {
+            let call = |token: Option<&str>| {
+                let req = client
+                    .post(format!("{base}{path}"))
+                    .json(&json!({ "userId": "u1" }));
+                match token {
+                    Some(t) => req.bearer_auth(t).send(),
+                    None => req.send(),
+                }
+            };
+            for wrong in [Some(doc_token.as_str()), Some("wrong"), None] {
+                let status = call(wrong).await.unwrap().status();
+                assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{path}");
+            }
+            let ok = call(Some(&auth.server_token())).await.unwrap().status();
+            assert!(ok.is_success(), "{path}: {ok}");
         }
+    }
 
-        let no_auth = Server::new(
+    /// Without `Y_SWEET_AUTH`: only signed requests open the backend's routes.
+    #[tokio::test]
+    async fn test_signed_requests_without_a_server_token() {
+        let (backend_key, keys) = key_pair("spaces-1");
+        let (own_key, _) = key_pair("ysweet-1");
+        // The backend's side: it keeps the headers of the last access check.
+        let seen: Arc<RwLock<Option<HeaderMap>>> = Default::default();
+        let seen_by_backend = seen.clone();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_url = format!("http://{}", backend.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/api/ysweet/validate",
+            axum::routing::post(move |headers: HeaderMap| async move {
+                *seen_by_backend.write().unwrap() = Some(headers);
+                Json(json!({ "ok": true }))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(backend, app).await });
+
+        let server = Server::new(
             None,
             Duration::from_secs(60),
             None,
             None,
-            None,
+            Some("/ysweet".to_string()),
             CancellationToken::new(),
             true,
             None,
             false,
-            None,
+            Some(backend_url),
             None,
             DEFAULT_VALIDATE_POLL_EVERY,
             DEFAULT_VALIDATE_RETRY_ATTEMPTS,
             DEFAULT_VALIDATE_RETRY_DELAY,
         )
         .await
-        .unwrap();
-        assert!(no_auth.check_auth(bearer("anything")).is_err());
+        .unwrap()
+        .with_service_auth(
+            Some(BackendVerifier::from_json(&keys).unwrap()),
+            Some(own_key),
+        );
+        let server = Arc::new(server);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let routes = server.routes();
+        tokio::spawn(server.clone().serve_internal(listener, true, routes));
+
+        let client = reqwest::Client::new();
+        let post = |path: &str, assertion: Option<String>| {
+            let req = client
+                .post(format!("http://{host}{path}"))
+                .json(&json!({ "userId": "u1", "authorization": "full" }));
+            match assertion {
+                Some(a) => req.header(SERVICE_ASSERTION_HEADER, a),
+                None => req.bearer_auth("anything"),
+            }
+            .send()
+        };
+        let sign = |path: &str| backend_assertion(&backend_key, "POST", path, json!({}));
+
+        // with and without the path prefix, which is part of what the backend signs.
+        for path in ["/doc/d1/auth?docId=d1&z=1", "/ysweet/doc/d1/auth"] {
+            assert_eq!(post(path, None).await.unwrap().status(), 401, "{path}");
+            let token = sign(path);
+            assert_eq!(
+                post(path, Some(token.clone())).await.unwrap().status(),
+                200,
+                "{path}"
+            );
+            assert_eq!(
+                post(path, Some(token)).await.unwrap().status(),
+                401,
+                "replay"
+            );
+        }
+        let other_doc = sign("/doc/d1/auth");
+        assert_eq!(
+            post("/doc/d2/auth", Some(other_doc))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        for (method, path) in [("GET", "/d/d1/as-update"), ("GET", "/doc/d1/as-update")] {
+            let url = format!("http://{host}{path}");
+            assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+            let token = backend_assertion(&backend_key, method, path, json!({}));
+            let res = client
+                .get(&url)
+                .header(SERVICE_ASSERTION_HEADER, token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "{path}");
+        }
+
+        // a socket opens with a ticket only, and its access check is signed.
+        let ws = format!("ws://{host}/d/d1/ws/d1");
+        assert!(connect(&ws).await.is_err());
+        let path = "/doc/d1/auth";
+        let res = post(path, Some(sign(path))).await.unwrap();
+        let token: ClientToken = res.json().await.unwrap();
+        let mut socket = connect(&format!("{ws}?token={}", token.token.unwrap()))
+            .await
+            .unwrap();
+        assert!(next_binary(&mut socket).await.is_some());
+        let headers = seen.read().unwrap().clone().unwrap();
+        assert!(headers.contains_key(SERVICE_ASSERTION_HEADER));
+        assert!(!headers.contains_key("authorization"));
     }
 
     #[tokio::test]
@@ -2144,7 +2270,6 @@ mod test {
         headers: HeaderMap,
     ) -> Result<Json<ClientToken>, AppError> {
         auth_doc(
-            server_header(server),
             TypedHeader(headers::Host::from(http::uri::Authority::from_static(
                 "localhost",
             ))),

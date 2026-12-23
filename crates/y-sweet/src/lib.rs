@@ -6,4 +6,5 @@ pub mod kms_secrets;
 pub mod metrics;
 pub mod otel;
 pub mod server;
+pub mod service_auth;
 pub mod stores;

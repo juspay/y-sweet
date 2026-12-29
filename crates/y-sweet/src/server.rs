@@ -971,6 +971,7 @@ async fn handle_socket(
     issued: Option<std::time::Instant>,
 ) {
     let conn_cancel = CancellationToken::new();
+    let _cancel_on_exit = conn_cancel.clone().drop_guard();
     let conn_id = server_state
         .next_conn_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1789,6 +1790,21 @@ mod test {
         .await;
         assert!(matches!(res, Err(AppError(StatusCode::UNAUTHORIZED, _))));
         assert!(!closes(&mut kept, true).await);
+    }
+
+    #[tokio::test]
+    async fn test_client_close_cancels_the_connection_token() {
+        let (server, doc_id, url) = served().await;
+        let ticket = server_ticket(&server, &doc_id, None).await;
+        let mut ws = connect(&format!("{url}?token={ticket}")).await.unwrap();
+        assert!(next_binary(&mut ws).await.is_some());
+        let token = server.conns.iter().next().unwrap().2.clone();
+        assert!(!token.is_cancelled());
+
+        ws.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

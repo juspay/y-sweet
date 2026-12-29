@@ -1,12 +1,14 @@
+use crate::doc_connection::Callback;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt::Formatter;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use thiserror::Error;
 use yrs::block::ClientID;
 use yrs::updates::decoder::{Decode, Decoder};
 use yrs::updates::encoder::{Encode, Encoder};
-use yrs::{Doc, Observer, Subscription};
+use yrs::{Doc, Observer, Subscription, Transact, Update};
 
 const NULL_STR: &str = "null";
 
@@ -32,6 +34,22 @@ pub struct Awareness {
     states: HashMap<ClientID, String>,
     pub(crate) meta: HashMap<ClientID, MetaClientState>,
     on_update: Option<AwarenessObserver>,
+    on_doc_update: Arc<Observer<Callback>>,
+    #[allow(unused)] // acts as RAII guard
+    doc_subscription: Subscription,
+    /// Loads a new doc that replaces a damaged one.
+    pub(crate) load_doc: Option<Box<dyn Fn() -> anyhow::Result<Doc> + Send + Sync>>,
+}
+
+fn observe_doc(doc: &Doc, listeners: &Arc<Observer<Callback>>) -> Subscription {
+    let listeners = listeners.clone();
+    doc.observe_update_v1(move |_, event| {
+        // After a panic in yrs the update is not complete.
+        if !std::thread::panicking() {
+            listeners.trigger(|listener| listener(&event.update));
+        }
+    })
+    .unwrap()
 }
 
 impl Awareness {
@@ -39,12 +57,36 @@ impl Awareness {
     /// Awareness instance has full ownership of that document. If necessary it can be accessed
     /// using either [Awareness::doc] or [Awareness::doc_mut] methods.
     pub fn new(doc: Doc) -> Self {
+        let on_doc_update = Arc::default();
         Awareness {
+            doc_subscription: observe_doc(&doc, &on_doc_update),
             doc,
             on_update: None,
+            on_doc_update,
+            load_doc: None,
             states: HashMap::new(),
             meta: HashMap::new(),
         }
+    }
+
+    /// Calls `listener` with each update of the doc, also after the doc is replaced.
+    pub(crate) fn on_doc_update(&self, listener: Callback) -> Subscription {
+        self.on_doc_update.subscribe(listener)
+    }
+
+    /// A panic in yrs can leave a damaged doc, so a new one replaces it and an error is returned.
+    /// Without a new doc the panic continues, and the poisoned lock stops any further use.
+    pub(crate) fn apply_doc_update(&mut self, update: Update) -> Result<(), super::Error> {
+        let apply = || self.doc.transact_mut().apply_update(update);
+        let Err(panic) = catch_unwind(AssertUnwindSafe(apply)) else {
+            return Ok(());
+        };
+        let Some(Ok(doc)) = self.load_doc.as_ref().map(|load| load()) else {
+            resume_unwind(panic);
+        };
+        self.doc_subscription = observe_doc(&doc, &self.on_doc_update);
+        self.doc = doc;
+        Err(super::Error::Other("yrs panicked".into()))
     }
 
     /// Returns a channel receiver for an incoming awareness events. This channel can be cloned.
@@ -304,7 +346,7 @@ impl Decode for AwarenessUpdate {
         for _ in 0..len {
             let client_id: ClientID = decoder.read_var()?;
             let clock: u32 = decoder.read_var()?;
-            let json = decoder.read_string()?.to_string();
+            let json = super::read_text(decoder)?.to_string();
             clients.insert(client_id, AwarenessUpdateEntry { clock, json });
         }
 

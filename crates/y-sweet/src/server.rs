@@ -1981,6 +1981,28 @@ mod test {
         assert_eq!(awareness.read().unwrap().clients().len(), 1);
     }
 
+    #[tokio::test]
+    async fn test_connection_ends_normally_after_a_panic_in_yrs() {
+        let (server, doc_id, url) = served().await;
+        let (mut ws, token) = connect_as(&server, &doc_id, &url, "u1").await;
+        // yrs inserts the text item 8:0, and panics on the next item, which has 8:0 as its parent.
+        let update = [1, 2, 8, 0, 4, 1, 1, b't', 1, b'y', 4, 0, 8, 0, 1, b'x', 0];
+        let msg = [&[0, 2, update.len() as u8], &update[..]].concat();
+        ws.send(WsMessage::Binary(msg)).await.unwrap();
+        assert_full_reply(&mut ws, 0).await;
+        assert!(!token.is_cancelled());
+
+        ws.close(None).await.unwrap();
+        let closed = async {
+            while !server.conns.is_empty() || !server.user_queued_bytes.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .unwrap();
+    }
+
     async fn request_without_reading(ws: &mut Client, requests: usize) {
         for _ in 0..requests {
             let request = WsMessage::Binary(SYNC_STEP_1_EMPTY.to_vec());

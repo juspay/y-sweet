@@ -2,6 +2,7 @@ use crate::api_types::Authorization;
 use crate::sync::{
     self,
     awareness::{Awareness, AwarenessUpdateEntry},
+    update_decoder::decode_update,
     DefaultProtocol, Message, Protocol, SyncMessage, MSG_SYNC, MSG_SYNC_UPDATE,
 };
 use serde::Deserialize;
@@ -13,17 +14,17 @@ use yrs::{
         decoder::Decode,
         encoder::{Encode, Encoder, EncoderV1},
     },
-    ReadTxn, Subscription, Transact, Update,
+    ReadTxn, Subscription, Transact,
 };
 
 // TODO: this is an implementation detail and should not be exposed.
 pub const DOC_NAME: &str = "doc";
 
 #[cfg(not(feature = "sync"))]
-type Callback = Arc<dyn Fn(&[u8]) + 'static>;
+pub(crate) type Callback = Arc<dyn Fn(&[u8]) + 'static>;
 
 #[cfg(feature = "sync")]
-type Callback = Arc<dyn Fn(&[u8]) + 'static + Send + Sync>;
+pub(crate) type Callback = Arc<dyn Fn(&[u8]) + 'static + Send + Sync>;
 
 const SYNC_STATUS_MESSAGE: u8 = 102;
 const MAX_AWARENESS_ENTRY_BYTES: usize = 16 * 1024;
@@ -109,10 +110,9 @@ impl DocConnection {
             }
 
             let doc_subscription = {
-                let doc = awareness.doc();
                 let callback = callback.clone();
                 let closed = closed.clone();
-                doc.observe_update_v1(move |_, event| {
+                awareness.on_doc_update(Arc::new(move |update| {
                     if closed.get().is_some() {
                         return;
                     }
@@ -120,11 +120,10 @@ impl DocConnection {
                     let mut encoder = EncoderV1::new();
                     encoder.write_var(MSG_SYNC);
                     encoder.write_var(MSG_SYNC_UPDATE);
-                    encoder.write_buf(&event.update);
+                    encoder.write_buf(update);
                     let msg = encoder.to_vec();
                     callback(&msg);
-                })
-                .unwrap()
+                }))
             };
 
             let callback = callback.clone();
@@ -232,7 +231,7 @@ impl DocConnection {
                 SyncMessage::SyncStep2(update) => {
                     if can_write {
                         let mut awareness = a.write().unwrap();
-                        protocol.handle_sync_step2(&mut awareness, Update::decode_v1(&update)?)
+                        protocol.handle_sync_step2(&mut awareness, decode_update(&update)?)
                     } else {
                         Err(sync::Error::PermissionDenied {
                             reason: "Token does not have write access".to_string(),
@@ -242,7 +241,7 @@ impl DocConnection {
                 SyncMessage::Update(update) => {
                     if can_write {
                         let mut awareness = a.write().unwrap();
-                        protocol.handle_update(&mut awareness, Update::decode_v1(&update)?)
+                        protocol.handle_update(&mut awareness, decode_update(&update)?)
                     } else {
                         Err(sync::Error::PermissionDenied {
                             reason: "Token does not have write access".to_string(),
@@ -290,7 +289,7 @@ impl Drop for DocConnection {
 
         // If this client had an awareness state, remove it.
         if let Some(client_id) = self.client_id.get() {
-            let mut awareness = self.awareness.write().unwrap();
+            let mut awareness = self.awareness.write().unwrap_or_else(|e| e.into_inner());
             awareness.remove_state(*client_id);
         }
     }
@@ -299,7 +298,15 @@ impl Drop for DocConnection {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::sync::awareness::AwarenessUpdate;
+    use crate::{
+        doc_sync::DocWithSyncKv, store::Store, sync::awareness::AwarenessUpdate,
+        sync_kv::test::MemoryStore,
+    };
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::Mutex,
+    };
+    use yrs::{Doc, GetString, StateVector, Text};
 
     fn connect(awareness: &Arc<RwLock<Awareness>>, user_id: &str) -> DocConnection {
         DocConnection::new(awareness.clone(), Authorization::Full, |_| {})
@@ -425,5 +432,88 @@ mod test {
         let no_user = DocConnection::new(Arc::clone(&awareness), Authorization::Full, |_| {});
         send(&no_user, &[(1, 4, "1")]);
         assert_eq!(awareness.read().unwrap().clients()[&1], "1");
+    }
+
+    #[tokio::test]
+    async fn entry_with_text_that_is_not_utf8_is_not_sent_to_others() {
+        let awareness = Arc::default();
+        let connection = connect(&awareness, "a");
+        let msg = |text: u8| [1, 5, 1, 1, 1, 1, text];
+        assert!(connection.send(&msg(0xf0)).await.is_err());
+        assert!(listed(&awareness).is_empty());
+    }
+
+    fn apply(connection: &DocConnection, update: Vec<u8>) {
+        let msg = Message::Sync(SyncMessage::Update(update));
+        connection.handle_msg(&DefaultProtocol, msg).unwrap();
+    }
+
+    fn insert(client_id: ClientID, text: &str) -> Vec<u8> {
+        let doc = Doc::with_client_id(client_id);
+        doc.get_or_insert_text("t")
+            .push(&mut doc.transact_mut(), text);
+        let txn = doc.transact();
+        txn.encode_state_as_update_v1(&StateVector::default())
+    }
+
+    /// yrs inserts the text item 8:0, and panics on the next item, which has 8:0 as its parent.
+    const PANICS: [u8; 17] = [1, 2, 8, 0, 4, 1, 1, b't', 1, b'y', 4, 0, 8, 0, 1, b'x', 0];
+
+    /// How often each of the words is in the doc.
+    fn words(awareness: &Arc<RwLock<Awareness>>) -> [usize; 4] {
+        let awareness = awareness.read().unwrap();
+        let text = awareness.doc().get_or_insert_text("t");
+        let text = text.get_string(&awareness.doc().transact());
+        ["one ", "two ", "three ", "y"].map(|word| text.matches(word).count())
+    }
+
+    #[tokio::test]
+    async fn new_doc_replaces_the_doc_after_a_panic_in_yrs() {
+        let store: Arc<Box<dyn Store>> = Arc::new(Box::new(MemoryStore::default()));
+        let load = || DocWithSyncKv::new("d", Some(store.clone()), || (), true);
+        let doc = load().await.unwrap();
+        let awareness = doc.awareness();
+        let options = awareness.read().unwrap().doc().options().clone();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sent = received.clone();
+        let other = DocConnection::new(awareness.clone(), Authorization::Full, move |msg| {
+            sent.lock().unwrap().push(msg.to_vec())
+        });
+        let connection = connect(&awareness, "a");
+        send(&connection, &[(1, 1, &state("a"))]);
+        apply(&other, insert(7, "one "));
+        let before = received.lock().unwrap().len();
+
+        let msg = Message::Sync(SyncMessage::Update(PANICS.to_vec()));
+        assert!(connection.handle_msg(&DefaultProtocol, msg).is_err());
+        assert!(doc.apply_update(&PANICS).is_err());
+        assert_eq!(received.lock().unwrap().len(), before);
+        assert_eq!(listed(&awareness), [1]);
+        assert_eq!(words(&awareness), [1, 0, 0, 0]);
+        assert_eq!(awareness.read().unwrap().doc().options(), &options);
+
+        apply(&connection, insert(9, "two "));
+        assert_eq!(received.lock().unwrap().len(), before + 1);
+        apply(&connect(&awareness, "c"), insert(10, "three "));
+        assert_eq!(received.lock().unwrap().len(), before + 2);
+        assert_eq!(words(&awareness), [1, 1, 1, 0]);
+
+        doc.sync_kv().persist().await.unwrap();
+        assert_eq!(words(&load().await.unwrap().awareness()), [1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn doc_is_not_used_after_a_panic_in_yrs_without_a_new_doc() {
+        for has_loader in [false, true] {
+            let mut awareness = Awareness::default();
+            if has_loader {
+                awareness.load_doc = Some(Box::new(|| Err(anyhow::anyhow!("not readable"))));
+            }
+            let awareness = Arc::new(RwLock::new(awareness));
+            let connection = connect(&awareness, "a");
+            let apply = move || apply(&connection, PANICS.to_vec());
+            assert!(catch_unwind(AssertUnwindSafe(apply)).is_err());
+            assert!(awareness.is_poisoned());
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Forked from [y-sync](https://github.com/y-crdt/y-sync/tree/master)
 
 pub mod awareness;
+pub(crate) mod update_decoder;
 
 use awareness::{Awareness, AwarenessUpdate};
 use thiserror::Error;
@@ -75,8 +76,7 @@ pub trait Protocol {
         awareness: &mut Awareness,
         update: Update,
     ) -> Result<Option<Message>, Error> {
-        let mut txn = awareness.doc().transact_mut();
-        txn.apply_update(update);
+        awareness.apply_doc_update(update)?;
         Ok(None)
     }
 
@@ -202,7 +202,7 @@ impl Decode for Message {
             }
             MSG_AUTH => {
                 let reason = if decoder.read_var::<u8>()? == PERMISSION_DENIED {
-                    Some(decoder.read_string()?.to_string())
+                    Some(read_text(decoder)?.to_string())
                 } else {
                     None
                 };
@@ -248,6 +248,11 @@ impl Encode for SyncMessage {
             }
         }
     }
+}
+
+/// `Read::read_string` does not check that the text is UTF-8.
+fn read_text<R: Read>(reader: &mut R) -> Result<&str, yrs::encoding::read::Error> {
+    std::str::from_utf8(reader.read_buf()?).map_err(|_| yrs::encoding::read::Error::UnexpectedValue)
 }
 
 /// The decoders reserve memory for the leading entry count before they read an entry.
@@ -335,7 +340,7 @@ impl<'a, D: Decoder> Iterator for MessageReader<'a, D> {
 #[cfg(test)]
 mod test {
     use super::{
-        Message, SyncMessage, MSG_AWARENESS, MSG_SYNC, MSG_SYNC_STEP_1, MSG_SYNC_STEP_2,
+        Message, SyncMessage, MSG_AUTH, MSG_AWARENESS, MSG_SYNC, MSG_SYNC_STEP_1, MSG_SYNC_STEP_2,
         MSG_SYNC_UPDATE,
     };
     use crate::sync::awareness::Awareness;
@@ -407,6 +412,16 @@ mod test {
         for count in [3, u32::MAX as u64, 1 << 40] {
             assert_count_refused(&[MSG_SYNC, MSG_SYNC_STEP_1], count);
             assert_count_refused(&[MSG_AWARENESS], count);
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_an_error() {
+        let auth = |text: u8| Message::decode_v1(&[MSG_AUTH, 0, 1, text]);
+        let entry = |text: u8| Message::decode_v1(&[MSG_AWARENESS, 5, 1, 1, 1, 1, text]);
+        for decode in [&auth as &dyn Fn(u8) -> _, &entry] {
+            assert!(decode(b'1').is_ok());
+            assert!(matches!(decode(0xf0), Err(Error::UnexpectedValue)));
         }
     }
 

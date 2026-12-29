@@ -30,7 +30,7 @@ type AwarenessObserver = Observer<Arc<dyn Fn(&Awareness, &Event) + Send + Sync +
 pub struct Awareness {
     pub doc: Doc,
     states: HashMap<ClientID, String>,
-    meta: HashMap<ClientID, MetaClientState>,
+    pub(crate) meta: HashMap<ClientID, MetaClientState>,
     on_update: Option<AwarenessObserver>,
 }
 
@@ -148,9 +148,7 @@ impl Awareness {
     fn update_meta(&mut self, client_id: ClientID) {
         match self.meta.entry(client_id) {
             Entry::Occupied(mut e) => {
-                let clock = e.get().clock + 1;
-                let meta = MetaClientState::new(clock);
-                e.insert(meta);
+                e.get_mut().clock += 1;
             }
             Entry::Vacant(e) => {
                 e.insert(MetaClientState::new(1));
@@ -236,7 +234,7 @@ impl Awareness {
                                 }
                             }
                         }
-                        e.insert(MetaClientState::new(clock));
+                        e.get_mut().clock = clock;
                         true
                     } else {
                         false
@@ -331,13 +329,15 @@ pub enum Error {
 }
 
 #[derive(Debug, Clone)]
-struct MetaClientState {
-    clock: u32,
+pub(crate) struct MetaClientState {
+    pub(crate) clock: u32,
+    /// The user who first used the client ID. It stays when the state is removed.
+    pub(crate) owner: Option<String>,
 }
 
 impl MetaClientState {
     fn new(clock: u32) -> Self {
-        MetaClientState { clock }
+        MetaClientState { clock, owner: None }
     }
 }
 

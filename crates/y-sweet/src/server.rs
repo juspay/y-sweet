@@ -1170,7 +1170,8 @@ async fn handle_socket(
         }
         tracing::warn!(doc_id = %send_doc_id, "Client does not read its messages, closing connection");
         conn_cancel_send.cancel();
-    });
+    })
+    .with_user_id(user_id.clone());
 
     loop {
         tokio::select! {
@@ -1957,6 +1958,27 @@ mod test {
         let token = newest.unwrap().2.clone();
         assert!(!token.is_cancelled());
         (ws, token)
+    }
+
+    #[tokio::test]
+    async fn test_awareness_entry_belongs_to_the_ticket_user() {
+        use y_sweet_core::sync::Message;
+        use yrs::{updates::encoder::Encode, Doc};
+
+        let (server, doc_id, url) = served().await;
+        let (mut ws, _) = connect_as(&server, &doc_id, &url, "u1").await;
+        for (client_id, user_id) in [(1, "u2"), (2, "u1")] {
+            let mut client = Awareness::new(Doc::with_client_id(client_id));
+            client.set_local_state(json!({ "user": { "id": user_id } }).to_string());
+            let entry = Message::Awareness(client.update().unwrap()).encode_v1();
+            ws.send(WsMessage::Binary(entry)).await.unwrap();
+        }
+
+        let awareness = server.docs.get(&doc_id).unwrap().awareness();
+        while !awareness.read().unwrap().clients().contains_key(&2) {
+            next_binary(&mut ws).await.unwrap();
+        }
+        assert_eq!(awareness.read().unwrap().clients().len(), 1);
     }
 
     async fn request_without_reading(ws: &mut Client, requests: usize) {

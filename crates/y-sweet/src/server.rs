@@ -112,6 +112,19 @@ impl Drop for QueuedBytes {
     }
 }
 
+/// The locks of the docs that are loading.
+type LoadingDocs = DashMap<String, Arc<tokio::sync::Mutex<()>>>;
+
+/// The drop removes the lock of the doc if no caller uses it.
+struct RemoveUnusedLock<'a>(&'a LoadingDocs, &'a str);
+
+impl Drop for RemoveUnusedLock<'_> {
+    fn drop(&mut self) {
+        self.0
+            .remove_if(self.1, |_, lock| Arc::strong_count(lock) == 1);
+    }
+}
+
 /// `(authorization, user_id, sid, ticket issued at)`
 #[derive(Clone)]
 struct VerifiedIdentity(Authorization, Option<String>, Option<String>, Option<std::time::Instant>);
@@ -153,6 +166,8 @@ fn normalize_path_prefix(prefix: String) -> String {
 
 pub struct Server {
     docs: Arc<DashMap<String, DocWithSyncKv>>,
+    /// One lock for each doc that loads now, so that callers who come together load it once.
+    loading: LoadingDocs,
     doc_worker_tracker: TaskTracker,
     store: Option<Arc<Box<dyn Store>>>,
     checkpoint_freq: Duration,
@@ -213,6 +228,7 @@ impl Server {
         }
         Ok(Self {
             docs,
+            loading: DashMap::new(),
             doc_worker_tracker: TaskTracker::new(),
             store: store.map(Arc::new),
             checkpoint_freq,
@@ -607,9 +623,15 @@ impl Server {
         doc_id: &str,
     ) -> Result<MappedRef<'_, String, DocWithSyncKv, DocWithSyncKv>> {
         if !self.docs.contains_key(doc_id) {
-            tracing::info!(doc_id=%doc_id, "Loading doc");
-            self.load_doc(doc_id).await?;
-            self.metrics.documents_loaded.add(1, &[]);
+            // Declared first, so that it drops after `lock`, also when this future is cancelled.
+            let _remove_unused = RemoveUnusedLock(&self.loading, doc_id);
+            let lock = self.loading.entry(doc_id.to_string()).or_default().clone();
+            let _guard = lock.lock().await;
+            if !self.docs.contains_key(doc_id) {
+                tracing::info!(doc_id=%doc_id, "Loading doc");
+                self.load_doc(doc_id).await?;
+                self.metrics.documents_loaded.add(1, &[]);
+            }
         }
 
         Ok(self
@@ -1464,6 +1486,7 @@ fn get_authorization_from_plane_header(headers: HeaderMap) -> Result<Authorizati
 mod test {
     use super::*;
     use crate::service_auth::test::{backend_assertion, key_pair};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
     use y_sweet_core::api_types::Authorization;
 
     /// The backend's key pair in these tests.
@@ -2492,9 +2515,12 @@ mod test {
         assert!(matches!(res, Err(AppError(StatusCode::UNAUTHORIZED, _))));
     }
 
+    /// Each error sent here fails one `get`. The others wait until the sender is dropped.
+    type Gate = Arc<tokio::sync::Mutex<UnboundedReceiver<StoreError>>>;
+
     /// Records the key calls a doc gets, in order.
     #[derive(Clone, Default)]
-    struct KeyLog(Arc<std::sync::Mutex<Vec<String>>>);
+    struct KeyLog(Arc<std::sync::Mutex<Vec<String>>>, Option<Gate>);
 
     impl KeyLog {
         fn events(&self) -> Vec<String> {
@@ -2512,6 +2538,11 @@ mod test {
         }
         async fn get(&self, key: &str) -> y_sweet_core::store::Result<Option<Vec<u8>>> {
             self.log(format!("get {key}"));
+            if let Some(gate) = &self.1 {
+                if let Some(e) = gate.lock().await.recv().await {
+                    return Err(e);
+                }
+            }
             Ok(None)
         }
         async fn set(&self, _key: &str, _value: Vec<u8>) -> y_sweet_core::store::Result<()> {
@@ -2655,5 +2686,75 @@ mod test {
         }
         assert!(!server.docs.contains_key("d1"));
         assert_eq!(log.events().last().unwrap(), "release d1");
+    }
+
+    async fn gated_server() -> (Arc<Server>, KeyLog, UnboundedSender<StoreError>) {
+        let (mut server, mut log) = key_log_server(Duration::from_secs(60)).await;
+        let (sender, gate) = unbounded_channel();
+        log.1 = Some(Arc::new(tokio::sync::Mutex::new(gate)));
+        let store: Box<dyn Store> = Box::new(log.clone());
+        Arc::get_mut(&mut server).unwrap().store = Some(Arc::new(store));
+        (server, log, sender)
+    }
+
+    async fn open_d1(server: &Server) -> Result<Arc<RwLock<Awareness>>> {
+        Ok(server.get_or_create_doc("d1").await?.awareness())
+    }
+
+    #[tokio::test]
+    async fn test_overlapping_opens_load_a_doc_once() {
+        let (server, log, gate) = gated_server().await;
+        let mut first = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert_eq!(log.events(), ["get d1/data.ysweet"]);
+        let mut others = futures::future::join_all((0..5).map(|_| open_d1(&server)));
+        assert!(futures::poll!(&mut others).is_pending());
+
+        drop(gate);
+        let (first, others) = tokio::join!(first, others);
+        let first = first.unwrap();
+        assert_eq!(log.events(), ["get d1/data.ysweet"]);
+        for other in others {
+            assert!(Arc::ptr_eq(&first, &other.unwrap()));
+        }
+        assert!(server.loading.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_open_does_not_leave_its_lock() {
+        let (server, log, _gate) = gated_server().await;
+        let mut first = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut second).is_pending());
+
+        // The second open still waits for the lock, so a third one has to share it.
+        drop(first);
+        let mut third = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(log.events().len(), 2);
+
+        drop((second, third));
+        assert!(server.loading.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_waiting_open_loads_the_doc_after_a_failed_load() {
+        let (server, log, gate) = gated_server().await;
+        let mut first = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(log.events().len(), 1);
+
+        gate.send(StoreError::ConnectionError("down".into()))
+            .unwrap();
+        drop(gate);
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.is_err());
+        assert!(second.is_ok());
+        assert_eq!(log.events().len(), 2);
+        assert!(server.loading.is_empty());
     }
 }

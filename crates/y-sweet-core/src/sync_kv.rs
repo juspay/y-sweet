@@ -5,7 +5,7 @@ use std::{
     convert::Infallible,
     ops::Bound,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -15,7 +15,9 @@ pub struct SyncKv {
     data: Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>>,
     store: Option<Arc<Box<dyn Store>>>,
     key: String,
-    dirty: AtomicBool,
+    edits: AtomicU64,
+    /// The value of `edits` that the last successful save contains.
+    saved: AtomicU64,
     dirty_callback: Box<dyn Fn() + Send + Sync>,
     shutdown: AtomicBool,
 }
@@ -43,7 +45,8 @@ impl SyncKv {
             data: Arc::new(Mutex::new(data)),
             store,
             key,
-            dirty: AtomicBool::new(false),
+            edits: AtomicU64::new(0),
+            saved: AtomicU64::new(0),
             dirty_callback: Box::new(callback),
             shutdown: AtomicBool::new(false),
         })
@@ -51,16 +54,18 @@ impl SyncKv {
 
     fn mark_dirty(&self) {
         if !self.shutdown.load(Ordering::SeqCst) {
-            let was_updated = !self.dirty.swap(true, Ordering::SeqCst);
-            if was_updated {
+            let edits = self.edits.fetch_add(1, Ordering::SeqCst);
+            if edits == self.saved.load(Ordering::SeqCst) {
                 (self.dirty_callback)();
             }
         }
     }
 
     pub async fn persist(&self) -> Result<(), Box<dyn std::error::Error>> {
+        // Read before the copy: an edit that arrives later needs another save.
+        let edits = self.edits.load(Ordering::SeqCst);
         // Only persist if actually dirty
-        if !self.dirty.load(Ordering::SeqCst) {
+        if edits == self.saved.load(Ordering::SeqCst) {
             tracing::info!("Not persisting, no changes detected");
             return Ok(());
         }
@@ -74,8 +79,13 @@ impl SyncKv {
             tracing::info!(size=?snapshot.len(), "Persisting snapshot");
             store.set(&self.key, snapshot).await?;
         }
-        self.dirty.store(false, Ordering::SeqCst);
+        self.saved.store(edits, Ordering::SeqCst);
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self) -> bool {
+        self.edits.load(Ordering::SeqCst) != self.saved.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -204,15 +214,19 @@ impl<'a> yrs_kvstore::KVStore<'a> for SyncKv {
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
-    use crate::store::Result;
+    use crate::store::{Result, StoreError};
     use async_trait::async_trait;
     use dashmap::DashMap;
     use std::sync::atomic::AtomicUsize;
     use tokio;
 
+    type SetHook = Box<dyn FnOnce() -> Result<()> + Send>;
+
     #[derive(Default, Clone)]
     pub(crate) struct MemoryStore {
         data: Arc<DashMap<String, Vec<u8>>>,
+        /// Runs inside the next `set`, before the write.
+        on_set: Arc<Mutex<Option<SetHook>>>,
     }
 
     #[cfg_attr(not(feature = "single-threaded"), async_trait)]
@@ -227,6 +241,10 @@ pub(crate) mod test {
         }
 
         async fn set(&self, key: &str, value: Vec<u8>) -> Result<()> {
+            let hook = self.on_set.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
             self.data.insert(key.to_owned(), value);
             Ok(())
         }
@@ -315,21 +333,74 @@ pub(crate) mod test {
             .await
             .unwrap();
 
-        assert!(!sync_kv.dirty.load(Ordering::SeqCst));
+        assert!(!sync_kv.is_dirty());
 
         sync_kv.set(b"foo", b"bar");
-        assert!(sync_kv.dirty.load(Ordering::SeqCst));
+        assert!(sync_kv.is_dirty());
 
         sync_kv.persist().await.unwrap();
-        assert!(!sync_kv.dirty.load(Ordering::SeqCst));
+        assert!(!sync_kv.is_dirty());
         assert_eq!(store.data.len(), 1);
 
         store.data.clear();
 
-        assert!(!sync_kv.dirty.load(Ordering::SeqCst));
+        assert!(!sync_kv.is_dirty());
         sync_kv.persist().await.unwrap();
 
         // Should not persist when not dirty
         assert!(store.data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn edit_during_persist_stays_dirty() {
+        let store = MemoryStore::default();
+        let c = CallbackCounter::default();
+        let sync_kv = SyncKv::new(Some(Arc::new(Box::new(store.clone()))), "foo", c.callback())
+            .await
+            .unwrap();
+        let sync_kv = Arc::new(sync_kv);
+
+        sync_kv.set(b"a", b"1");
+        let editor = sync_kv.clone();
+        *store.on_set.lock().unwrap() = Some(Box::new(move || {
+            editor.set(b"b", b"2");
+            editor.set(b"c", b"3");
+            Ok(())
+        }));
+        sync_kv.persist().await.unwrap();
+        assert!(sync_kv.is_dirty());
+        assert_eq!(c.count(), 1);
+
+        sync_kv.persist().await.unwrap();
+        assert!(!sync_kv.is_dirty());
+        let reloaded = SyncKv::new(Some(Arc::new(Box::new(store.clone()))), "foo", || ())
+            .await
+            .unwrap();
+        assert_eq!(reloaded.get(b"a"), Some(b"1".to_vec()));
+        assert_eq!(reloaded.get(b"b"), Some(b"2".to_vec()));
+        assert_eq!(reloaded.get(b"c"), Some(b"3".to_vec()));
+
+        sync_kv.set(b"d", b"4");
+        assert_eq!(c.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_persist_stays_dirty() {
+        let store = MemoryStore::default();
+        let sync_kv = SyncKv::new(Some(Arc::new(Box::new(store.clone()))), "foo", || ())
+            .await
+            .unwrap();
+
+        sync_kv.set(b"foo", b"bar");
+        *store.on_set.lock().unwrap() = Some(Box::new(|| {
+            Err(StoreError::ConnectionError("down".to_owned()))
+        }));
+        assert!(sync_kv.persist().await.is_err());
+        assert!(sync_kv.is_dirty());
+        assert!(store.data.is_empty());
+
+        sync_kv.persist().await.unwrap();
+        assert!(!sync_kv.is_dirty());
+        assert_eq!(store.data.len(), 1);
     }
 }

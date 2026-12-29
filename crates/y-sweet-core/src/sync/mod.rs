@@ -4,6 +4,7 @@ pub mod awareness;
 
 use awareness::{Awareness, AwarenessUpdate};
 use thiserror::Error;
+use yrs::encoding::read::{Cursor, Read};
 use yrs::updates::decoder::{Decode, Decoder};
 use yrs::updates::encoder::{Encode, Encoder};
 use yrs::{ReadTxn, StateVector, Transact, Update};
@@ -195,6 +196,7 @@ impl Decode for Message {
             }
             MSG_AWARENESS => {
                 let data = decoder.read_buf()?;
+                check_count(data)?;
                 let update = AwarenessUpdate::decode_v1(data)?;
                 Ok(Message::Awareness(update))
             }
@@ -248,21 +250,34 @@ impl Encode for SyncMessage {
     }
 }
 
+/// The decoders reserve memory for the leading entry count before they read an entry.
+/// Every entry takes at least one byte, so a count larger than the data is not valid.
+fn check_count(data: &[u8]) -> Result<(), yrs::encoding::read::Error> {
+    let count: u64 = Cursor::new(data).read_var()?;
+    if count > data.len() as u64 {
+        return Err(yrs::encoding::read::Error::UnexpectedValue);
+    }
+    Ok(())
+}
+
 impl Decode for SyncMessage {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, yrs::encoding::read::Error> {
         let tag: u8 = decoder.read_var()?;
         match tag {
             MSG_SYNC_STEP_1 => {
                 let buf = decoder.read_buf()?;
+                check_count(buf)?;
                 let sv = StateVector::decode_v1(buf)?;
                 Ok(SyncMessage::SyncStep1(sv))
             }
             MSG_SYNC_STEP_2 => {
                 let buf = decoder.read_buf()?;
+                check_count(buf)?;
                 Ok(SyncMessage::SyncStep2(buf.into()))
             }
             MSG_SYNC_UPDATE => {
                 let buf = decoder.read_buf()?;
+                check_count(buf)?;
                 Ok(SyncMessage::Update(buf.into()))
             }
             _ => Err(yrs::encoding::read::Error::UnexpectedValue),
@@ -319,11 +334,15 @@ impl<'a, D: Decoder> Iterator for MessageReader<'a, D> {
 
 #[cfg(test)]
 mod test {
-    use super::{Message, SyncMessage};
+    use super::{
+        Message, SyncMessage, MSG_AWARENESS, MSG_SYNC, MSG_SYNC_STEP_1, MSG_SYNC_STEP_2,
+        MSG_SYNC_UPDATE,
+    };
     use crate::sync::awareness::Awareness;
     use crate::sync::{DefaultProtocol, MessageReader, Protocol};
     use std::collections::HashMap;
-    use yrs::encoding::read::Cursor;
+    use yrs::encoding::read::{Cursor, Error};
+    use yrs::encoding::write::Write;
     use yrs::updates::decoder::{Decode, DecoderV1};
     use yrs::updates::encoder::{Encode, Encoder, EncoderV1};
     use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
@@ -356,6 +375,79 @@ mod test {
             let decoded = Message::decode_v1(&encoded)
                 .unwrap_or_else(|_| panic!("failed to decode {:?}", msg));
             assert_eq!(decoded, msg);
+        }
+    }
+
+    fn assert_count_refused(tags: &[u8], count: u64) {
+        let mut payload = EncoderV1::new();
+        payload.write_var(count);
+        payload.write_u8(0);
+        let mut msg = EncoderV1::new();
+        tags.iter().for_each(|tag| msg.write_var(*tag));
+        msg.write_buf(payload.to_vec());
+
+        let result = Message::decode_v1(&msg.to_vec());
+        assert!(
+            matches!(result, Err(Error::UnexpectedValue)),
+            "tags {tags:?}, count {count}: {result:?}"
+        );
+    }
+
+    #[test]
+    fn sync_update_count_larger_than_data() {
+        for tag in [MSG_SYNC_STEP_2, MSG_SYNC_UPDATE] {
+            for count in [3, u32::MAX as u64, 1 << 40] {
+                assert_count_refused(&[MSG_SYNC, tag], count);
+            }
+        }
+    }
+
+    #[test]
+    fn state_vector_and_awareness_count_larger_than_data() {
+        for count in [3, u32::MAX as u64, 1 << 40] {
+            assert_count_refused(&[MSG_SYNC, MSG_SYNC_STEP_1], count);
+            assert_count_refused(&[MSG_AWARENESS], count);
+        }
+    }
+
+    #[test]
+    fn messages_with_several_entries() {
+        let mut awareness = Awareness::new(Doc::with_client_id(1));
+        awareness.set_local_state("{}");
+        for id in 2..5 {
+            let mut other = Awareness::new(Doc::with_client_id(id));
+            let txt = other.doc().get_or_insert_text("text");
+            txt.push(&mut other.doc().transact_mut(), "hello");
+            other.set_local_state("{}");
+            let update = other
+                .doc()
+                .transact()
+                .encode_state_as_update_v1(&StateVector::default());
+            awareness
+                .doc()
+                .transact_mut()
+                .apply_update(Update::decode_v1(&update).unwrap());
+            awareness.apply_update(other.update().unwrap()).unwrap();
+        }
+        let sv = awareness.doc().transact().state_vector();
+        let update = awareness
+            .doc()
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let awareness_update = awareness.update().unwrap();
+        assert_eq!((sv.len(), update[0]), (3, 3));
+        assert_eq!(awareness_update.clients.len(), 4);
+
+        for msg in [
+            Message::Sync(SyncMessage::SyncStep1(sv)),
+            Message::Sync(SyncMessage::SyncStep1(StateVector::default())),
+            Message::Sync(SyncMessage::SyncStep2(update.clone())),
+            Message::Sync(SyncMessage::SyncStep2(vec![0, 0])),
+            Message::Sync(SyncMessage::Update(update)),
+            Message::Sync(SyncMessage::Update(vec![0, 0])),
+            Message::Awareness(awareness_update),
+        ] {
+            assert_eq!(Message::decode_v1(&msg.encode_v1()).unwrap(), msg);
         }
     }
 

@@ -13,7 +13,7 @@ use xyne_doc_crypto::DocEncryption;
 /// writing docs unencrypted.
 ///
 /// Docs are encrypted by Y-Sweet itself with per-doc keys that the backend pushes sealed to
-/// `grant_key`. CSEK docs stay readable.
+/// `grant_key`.
 pub fn gcs_options(store_encryption: bool, grant_key: Option<&str>) -> anyhow::Result<GcsOptions> {
     if !store_encryption {
         return Ok(GcsOptions::default());

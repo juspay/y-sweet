@@ -1,7 +1,6 @@
 use async_trait::async_trait;
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::model::Object;
-use google_cloud_storage::model_ext::KeyAes256;
 use std::sync::{Arc, OnceLock};
 use xyne_doc_crypto::{is_encrypted_doc, DocCryptoError, DocEncryption};
 use y_sweet_core::store::{Result, Store, StoreError};
@@ -10,10 +9,7 @@ use y_sweet_core::store::{Result, Store, StoreError};
 /// backend's `SafeStorageService` format.
 const META_ENC_VERSION: &str = "enc-v";
 const META_WRAPPED_KEY: &str = "enc-wdek";
-/// A doc GCS holds under a CSEK, from before Y-Sweet encrypted docs itself; read only.
-#[cfg(test)]
-const ENC_VERSION: &str = "1";
-/// A doc encrypted by Y-Sweet itself with its per-doc key (`xyne_doc_crypto`); no CSEK.
+/// A doc encrypted by Y-Sweet itself with its per-doc key (`xyne_doc_crypto`).
 const ENC_VERSION_LOCAL: &str = "3";
 
 const DOC_KEY_SUFFIX: &str = "/data.ysweet";
@@ -84,10 +80,6 @@ fn enc_version_of(object: &Object) -> Option<&str> {
     object.metadata.get(META_ENC_VERSION).map(String::as_str)
 }
 
-fn aes_key(key: &[u8; 32]) -> Result<KeyAes256> {
-    KeyAes256::new(key).map_err(|_| StoreError::ConnectionError("invalid CSEK length".to_string()))
-}
-
 fn encryption_error(op: &str, doc_id: &str, err: impl std::fmt::Display) -> StoreError {
     StoreError::ConnectionError(format!("{} for doc {}: {}", op, doc_id, err))
 }
@@ -135,7 +127,7 @@ impl GcsStore {
         })
     }
 
-    /// Fetches object metadata only; needs no CSEK. `None` if absent.
+    /// Fetches object metadata only. `None` if absent.
     async fn object_metadata(&self, object_key: &str) -> Result<Option<Object>> {
         match self
             .control
@@ -151,18 +143,10 @@ impl GcsStore {
         }
     }
 
-    async fn read_all(
-        &self,
-        object_key: &str,
-        key: Option<KeyAes256>,
-        generation: Option<i64>,
-    ) -> Result<Option<Vec<u8>>> {
+    async fn read_all(&self, object_key: &str, generation: Option<i64>) -> Result<Option<Vec<u8>>> {
         let mut req = self
             .storage
             .read_object(bucket_resource(&self.bucket), object_key);
-        if let Some(key) = key {
-            req = req.set_key(key);
-        }
         if let Some(generation) = generation {
             req = req.set_generation(generation);
         }
@@ -192,38 +176,26 @@ impl GcsStore {
         let Some(object) = self.object_metadata(object_key).await? else {
             return Ok(None);
         };
-        let Some(wrapped_key) = wrapped_key_of(&object) else {
-            // Legacy unencrypted doc: read as-is. Its first write encrypts it with the pushed key.
-            return self
-                .read_all(object_key, None, Some(object.generation))
-                .await;
-        };
         let doc_id = doc_id_from_key(key).ok_or_else(|| {
             StoreError::ConnectionError(format!("cannot derive doc id from key {}", key))
         })?;
+        // with store encryption on, every doc is encrypted here; anything else is refused
+        let (Some(wrapped_key), Some(ENC_VERSION_LOCAL)) =
+            (wrapped_key_of(&object), enc_version_of(&object))
+        else {
+            return Err(StoreError::ConnectionError(format!(
+                "doc {doc_id} is not encrypted by Y-Sweet"
+            )));
+        };
         let doc_key = enc
             .for_read(doc_id, wrapped_key)
             .map_err(|e| key_error(doc_id, e))?;
-        let plain = if enc_version_of(&object) == Some(ENC_VERSION_LOCAL) {
-            let Some(sealed) = self
-                .read_all(object_key, None, Some(object.generation))
-                .await?
-            else {
-                return Ok(None);
-            };
-            enc.open(&doc_key, doc_id, &sealed)
-                .map_err(|e| encryption_error("decrypt doc", doc_id, e))?
-        } else {
-            let aes = aes_key(&doc_key.key)?;
-            let Some(plain) = self
-                .read_all(object_key, Some(aes), Some(object.generation))
-                .await?
-            else {
-                return Ok(None);
-            };
-            plain
+        let Some(sealed) = self.read_all(object_key, Some(object.generation)).await? else {
+            return Ok(None);
         };
-        Ok(Some(plain))
+        enc.open(&doc_key, doc_id, &sealed)
+            .map(Some)
+            .map_err(|e| encryption_error("decrypt doc", doc_id, e))
     }
 
     async fn init_inner(&self) -> Result<()> {
@@ -262,7 +234,7 @@ impl Store for GcsStore {
         match &self.encryption {
             Some(enc) => self.get_encrypted(enc, key, &object_key).await,
             None => {
-                let contents = self.read_all(&object_key, None, None).await?;
+                let contents = self.read_all(&object_key, None).await?;
                 // A doc Y-Sweet encrypted, read with encryption off: refuse rather than hand
                 // back ciphertext as the doc.
                 if contents.as_deref().is_some_and(is_encrypted_doc) {
@@ -471,8 +443,5 @@ mod tests {
 
         let empty = Object::new().set_metadata([(META_WRAPPED_KEY, "")]);
         assert_eq!(wrapped_key_of(&empty), None);
-
-        let plain = Object::new().set_metadata([(META_ENC_VERSION, ENC_VERSION)]);
-        assert_eq!(wrapped_key_of(&plain), None);
     }
 }

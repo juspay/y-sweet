@@ -125,9 +125,9 @@ impl Drop for RemoveUnusedLock<'_> {
     }
 }
 
-/// `(authorization, user_id, sid, ticket issued at)`
+/// `(authorization, user_id, sid)`
 #[derive(Clone)]
-struct VerifiedIdentity(Authorization, Option<String>, Option<String>, Option<std::time::Instant>);
+struct VerifiedIdentity(Authorization, Option<String>, Option<String>);
 
 #[derive(Debug)]
 pub struct AppError(StatusCode, anyhow::Error);
@@ -192,8 +192,6 @@ pub struct Server {
     validate_retry_delay: Duration,
     tickets: Cache<String, Ticket>,
     revoked_sids: Cache<String, ()>,
-    /// When each doc's sessions were last closed.
-    closed_docs: Cache<String, std::time::Instant>,
     /// Every open socket: `conn_id -> (sid, doc_id, cancel)`.
     conns: DashMap<u64, (Option<String>, String, CancellationToken)>,
     next_conn_id: std::sync::atomic::AtomicU64,
@@ -259,10 +257,6 @@ impl Server {
                 .time_to_live(REVOKE_MEMORY)
                 .eviction_policy(EvictionPolicy::lru())
                 .build(),
-            closed_docs: Cache::builder()
-                .time_to_live(REVOKE_MEMORY)
-                .eviction_policy(EvictionPolicy::lru())
-                .build(),
             conns: DashMap::new(),
             next_conn_id: Default::default(),
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
@@ -303,23 +297,13 @@ impl Server {
         }
     }
 
-    async fn close_sessions(&self, sids: &[String], doc_ids: &[String]) {
+    async fn close_sessions(&self, sids: &[String]) {
         for sid in sids {
             self.revoked_sids.insert(sid.clone(), ()).await;
         }
-        let now = std::time::Instant::now();
-        for doc_id in doc_ids {
-            self.closed_docs.insert(doc_id.clone(), now).await;
-        }
-        // A ticket fetched before a migration must not open a socket after it.
-        for (ticket, t) in self.tickets.iter() {
-            if doc_ids.contains(&t.doc_id) {
-                self.tickets.invalidate(ticket.as_str()).await;
-            }
-        }
         for conn in self.conns.iter() {
-            let (sid, doc_id, cancel) = conn.value();
-            if sid.as_ref().is_some_and(|s| sids.contains(s)) || doc_ids.contains(doc_id) {
+            let (sid, _, cancel) = conn.value();
+            if sid.as_ref().is_some_and(|s| sids.contains(s)) {
                 cancel.cancel();
             }
         }
@@ -817,7 +801,7 @@ impl Server {
                 ))
             }
             Some(t) if t.doc_id == doc_id && std::time::Instant::now() < t.expires_at => {
-                Ok(VerifiedIdentity(t.authorization, Some(t.user_id), t.sid, Some(t.expires_at - TICKET_TTL)))
+                Ok(VerifiedIdentity(t.authorization, Some(t.user_id), t.sid))
             }
             _ => Err(AppError(
                 StatusCode::UNAUTHORIZED,
@@ -927,7 +911,6 @@ async fn handle_socket_upgrade(
     authorization: Authorization,
     user_id: Option<String>,
     sid: Option<String>,
-    issued: Option<std::time::Instant>,
     State(server_state): State<Arc<Server>>,
 ) -> Result<Response, AppError> {
     // Read-only clients may open a stored doc that is not loaded yet, but never create one.
@@ -958,7 +941,6 @@ async fn handle_socket_upgrade(
             doc_id,
             server_state_for_socket,
             sid,
-            issued,
         )
     }))
 }
@@ -967,7 +949,7 @@ async fn handle_socket_upgrade_full_path(
     ws: WebSocketUpgrade,
     Path((doc_id, doc_id2)): Path<(String, String)>,
     State(server_state): State<Arc<Server>>,
-    Extension(VerifiedIdentity(authorization, user_id, sid, issued)): Extension<VerifiedIdentity>,
+    Extension(VerifiedIdentity(authorization, user_id, sid)): Extension<VerifiedIdentity>,
 ) -> Result<Response, AppError> {
     if doc_id != doc_id2 {
         return Err(AppError(
@@ -981,7 +963,6 @@ async fn handle_socket_upgrade_full_path(
         authorization,
         user_id,
         sid,
-        issued,
         State(server_state),
     )
     .await
@@ -1011,7 +992,6 @@ async fn handle_socket_upgrade_single(
         authorization,
         None,
         None,
-        None,
         State(server_state),
     )
     .await
@@ -1028,7 +1008,6 @@ async fn handle_socket(
     doc_id: String,
     server_state: Arc<Server>,
     sid: Option<String>,
-    issued: Option<std::time::Instant>,
 ) {
     let conn_cancel = CancellationToken::new();
     let _cancel_on_exit = conn_cancel.clone().drop_guard();
@@ -1041,12 +1020,6 @@ async fn handle_socket(
     // A revoke between the ticket check and the insert above would otherwise miss this socket.
     if sid.is_some_and(|s| server_state.revoked_sids.contains_key(&s)) {
         conn_cancel.cancel();
-    }
-    // the same for a ticket redeemed before its doc's sessions were closed.
-    if let (Some(issued), Some(closed)) = (issued, server_state.closed_docs.get(&doc_id).await) {
-        if issued <= closed {
-            conn_cancel.cancel();
-        }
     }
 
     metrics.active_connections.add(1, &[]);
@@ -1366,17 +1339,14 @@ async fn auth_doc(
 struct CloseSessionsRequest {
     #[serde(default)]
     sids: Vec<String>,
-    #[serde(default, rename = "docIds")]
-    doc_ids: Vec<String>,
 }
 
-/// Closes every socket of these auth sessions and refuses their unused tickets. Closes every
-/// socket of these docs and drops their unused tickets; clients reconnect with a new ticket.
+/// Closes every socket of these auth sessions and refuses their unused tickets.
 async fn close_sessions(
     State(server_state): State<Arc<Server>>,
     Json(body): Json<CloseSessionsRequest>,
 ) -> Result<StatusCode, AppError> {
-    server_state.close_sessions(&body.sids, &body.doc_ids).await;
+    server_state.close_sessions(&body.sids).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1428,7 +1398,7 @@ async fn validate_user_middleware(
         }
         server_state.push_doc_key(&headers, &doc_id).await?;
         req.extensions_mut()
-            .insert(VerifiedIdentity(Authorization::Full, None, None, None));
+            .insert(VerifiedIdentity(Authorization::Full, None, None));
         return Ok(next.run(req).await);
     }
 
@@ -1896,7 +1866,7 @@ mod test {
         assert!(next_binary(&mut ws).await.is_some());
         assert!(next_binary(&mut kept).await.is_some());
 
-        server.close_sessions(&["s1".to_string()], &[]).await;
+        server.close_sessions(&["s1".to_string()]).await;
         assert!(closes(&mut ws, true).await);
         assert!(connect(&format!("{url}?token={unused}")).await.is_err());
         let res = server_auth(
@@ -2501,49 +2471,21 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_close_by_doc_and_plain_sid() {
+    async fn test_close_plain_sid() {
         let (server, doc_a, url_a) = served().await;
         let doc_b = server.create_doc().await.unwrap();
         let url_b = url_a.replace(&doc_a, &doc_b);
-        let open = |url: String, ticket: String| async move {
-            let mut ws = connect(&format!("{url}?token={ticket}")).await.unwrap();
-            assert!(next_binary(&mut ws).await.is_some());
-            ws
-        };
-        let unused_a = server_ticket(&server, &doc_a, None).await;
-        let unused_b = server_ticket(&server, &doc_b, None).await;
-        let mut a1 = open(url_a.clone(), server_ticket(&server, &doc_a, None).await).await;
-        let mut a2 = open(
-            url_a.clone(),
-            server_ticket(&server, &doc_a, Some("s9")).await,
-        )
-        .await;
-        let mut b = open(
-            url_b.clone(),
-            server_ticket(&server, &doc_b, Some("s1")).await,
-        )
-        .await;
-
-        let close_url = format!("{}/internal/close-sessions", http_base(&url_a));
-        let res = reqwest::Client::new()
-            .post(&close_url)
-            .header(SERVICE_ASSERTION_HEADER, signed("POST", &close_url))
-            .json(&serde_json::json!({ "docIds": [doc_a] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), reqwest::StatusCode::NO_CONTENT);
-        assert!(closes(&mut a1, true).await);
-        assert!(closes(&mut a2, true).await);
-        assert!(!closes(&mut b, true).await);
-        assert!(connect(&format!("{url_a}?token={unused_a}")).await.is_err());
-        let mut b2 = open(url_b.clone(), unused_b).await;
-        assert!(!closes(&mut b2, true).await);
-        open(url_a.clone(), server_ticket(&server, &doc_a, None).await).await;
+        let mut b = connect(&format!(
+            "{url_b}?token={}",
+            server_ticket(&server, &doc_b, Some("s1")).await
+        ))
+        .await
+        .unwrap();
+        assert!(next_binary(&mut b).await.is_some());
 
         // A plain socket with a sid closes with its session, and the session gets no new ticket.
         let unused = server_ticket(&server, &doc_b, Some("s1")).await;
-        server.close_sessions(&["s1".to_string()], &[]).await;
+        server.close_sessions(&["s1".to_string()]).await;
         assert!(closes(&mut b, true).await);
         assert!(connect(&format!("{url_b}?token={unused}")).await.is_err());
         let res = server_auth(

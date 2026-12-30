@@ -29,8 +29,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(clap::Args)]
 struct GcsArgs {
     /// Encrypt each doc here (`enc-v: 3`) with a per-doc key the backend pushes (header
-    /// `x-ysweet-doc-key`) sealed to Y_SWEET_WS_GRANT_PRIVATE_KEY; docs GCS still holds under a
-    /// CSEK stay readable. Requires Y_SWEET_WS_GRANT_PRIVATE_KEY.
+    /// `x-ysweet-doc-key`) sealed to Y_SWEET_WS_GRANT_PRIVATE_KEY. Requires Y_SWEET_WS_GRANT_PRIVATE_KEY.
     #[clap(
         long,
         action = clap::ArgAction::Set,

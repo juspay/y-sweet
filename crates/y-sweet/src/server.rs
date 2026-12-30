@@ -26,12 +26,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, RwLock,
+    },
     time::Duration,
 };
 use tokio::{
     net::TcpListener,
     sync::mpsc::{channel, Receiver},
+    time::timeout,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{span, Instrument, Level};
@@ -55,12 +59,21 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 // If we haven't received a pong in the last 40 seconds, we close the connection.
 // All modern browsers will respond to websocket pings with a pong message.
 const PONG_TIMEOUT: Duration = Duration::from_secs(40);
+// A client that reads at least this fast has enough time for a message of any size.
+const MIN_BYTES_PER_SECOND: usize = 64 << 10;
 
 // Defaults for the periodic mid-session access re-check; overridable via
 // Server::new (see main.rs's Y_SWEET_VALIDATE_* CLI/env options).
 pub const DEFAULT_VALIDATE_POLL_EVERY: Duration = Duration::from_secs(10);
 pub const DEFAULT_VALIDATE_RETRY_ATTEMPTS: u32 = 3;
 pub const DEFAULT_VALIDATE_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+// If more than this waits for a client, we close the connection. The client reconnects and resyncs.
+pub const DEFAULT_MAX_QUEUED_BYTES: usize = 64 << 20;
+// The same for all connections of one user together.
+pub const DEFAULT_MAX_QUEUED_BYTES_PER_USER: usize = 192 << 20;
+// A message up to this size can wait behind a doc that is larger than the connection limit.
+const SMALL_MESSAGE_BYTES: usize = 64 << 10;
 
 const CONNECT_VALIDATE_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_millis(50),
@@ -85,6 +98,31 @@ struct Ticket {
     // moka's `remove` still returns entries past their TTL until they are evicted.
     expires_at: std::time::Instant,
     sid: Option<String>,
+}
+
+/// The length of a message that waits for a client, and the counters that include it.
+/// The drop subtracts it, whether the message was sent or not.
+struct QueuedBytes(usize, [Arc<AtomicUsize>; 2]);
+
+impl Drop for QueuedBytes {
+    fn drop(&mut self) {
+        for counter in &self.1 {
+            counter.fetch_sub(self.0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The locks of the docs that are loading.
+type LoadingDocs = DashMap<String, Arc<tokio::sync::Mutex<()>>>;
+
+/// The drop removes the lock of the doc if no caller uses it.
+struct RemoveUnusedLock<'a>(&'a LoadingDocs, &'a str);
+
+impl Drop for RemoveUnusedLock<'_> {
+    fn drop(&mut self) {
+        self.0
+            .remove_if(self.1, |_, lock| Arc::strong_count(lock) == 1);
+    }
 }
 
 /// `(authorization, user_id, sid, ticket issued at)`
@@ -128,6 +166,8 @@ fn normalize_path_prefix(prefix: String) -> String {
 
 pub struct Server {
     docs: Arc<DashMap<String, DocWithSyncKv>>,
+    /// One lock for each doc that loads now, so that callers who come together load it once.
+    loading: LoadingDocs,
     doc_worker_tracker: TaskTracker,
     store: Option<Arc<Box<dyn Store>>>,
     checkpoint_freq: Duration,
@@ -157,6 +197,10 @@ pub struct Server {
     /// Every open socket: `conn_id -> (sid, doc_id, cancel)`.
     conns: DashMap<u64, (Option<String>, String, CancellationToken)>,
     next_conn_id: std::sync::atomic::AtomicU64,
+    max_queued_bytes: usize,
+    max_queued_bytes_per_user: usize,
+    /// The bytes that wait for each connected user.
+    user_queued_bytes: DashMap<String, Arc<AtomicUsize>>,
 }
 
 impl Server {
@@ -184,6 +228,7 @@ impl Server {
         }
         Ok(Self {
             docs,
+            loading: DashMap::new(),
             doc_worker_tracker: TaskTracker::new(),
             store: store.map(Arc::new),
             checkpoint_freq,
@@ -220,7 +265,16 @@ impl Server {
                 .build(),
             conns: DashMap::new(),
             next_conn_id: Default::default(),
+            max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
+            max_queued_bytes_per_user: DEFAULT_MAX_QUEUED_BYTES_PER_USER,
+            user_queued_bytes: DashMap::new(),
         })
+    }
+
+    pub fn with_queue_limits(mut self, per_connection: usize, per_user: usize) -> Self {
+        self.max_queued_bytes = per_connection;
+        self.max_queued_bytes_per_user = per_user;
+        self
     }
 
     /// Signed requests both ways (service_auth.rs).
@@ -569,9 +623,15 @@ impl Server {
         doc_id: &str,
     ) -> Result<MappedRef<'_, String, DocWithSyncKv, DocWithSyncKv>> {
         if !self.docs.contains_key(doc_id) {
-            tracing::info!(doc_id=%doc_id, "Loading doc");
-            self.load_doc(doc_id).await?;
-            self.metrics.documents_loaded.add(1, &[]);
+            // Declared first, so that it drops after `lock`, also when this future is cancelled.
+            let _remove_unused = RemoveUnusedLock(&self.loading, doc_id);
+            let lock = self.loading.entry(doc_id.to_string()).or_default().clone();
+            let _guard = lock.lock().await;
+            if !self.docs.contains_key(doc_id) {
+                tracing::info!(doc_id=%doc_id, "Loading doc");
+                self.load_doc(doc_id).await?;
+                self.metrics.documents_loaded.add(1, &[]);
+            }
         }
 
         Ok(self
@@ -971,6 +1031,7 @@ async fn handle_socket(
     issued: Option<std::time::Instant>,
 ) {
     let conn_cancel = CancellationToken::new();
+    let _cancel_on_exit = conn_cancel.clone().drop_guard();
     let conn_id = server_state
         .next_conn_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -990,15 +1051,16 @@ async fn handle_socket(
 
     metrics.active_connections.add(1, &[]);
     let (mut sink, mut stream) = socket.split();
-    let (send, mut recv) = channel::<Vec<u8>>(1024);
+    let (send, mut recv) = channel::<(Vec<u8>, QueuedBytes)>(1024);
 
     let last_pong = Arc::new(RwLock::new(tokio::time::Instant::now()));
     let last_pong_clone = last_pong.clone();
     let pong_metrics = metrics.clone();
     let pong_doc_id = doc_id.clone();
     let conn_cancel_ping = conn_cancel.clone();
+    let conn_cancel_writer = conn_cancel.clone();
 
-    tokio::spawn(async move {
+    let writer = async move {
         let mut ticker = tokio::time::interval(PING_EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_ping_sent: Option<tokio::time::Instant> = None;
@@ -1006,21 +1068,26 @@ async fn handle_socket(
         loop {
             tokio::select! {
                 msg = recv.recv() => {
-                    let Some(msg) = msg else {
+                    let Some((msg, _queued)) = msg else {
                         break;
                     };
-                    let _ = sink.send(Message::Binary(msg)).await;
+                    let limit = PONG_TIMEOUT + Duration::from_secs((msg.len() / MIN_BYTES_PER_SECOND) as u64);
+                    if timeout(limit, sink.send(Message::Binary(msg))).await.is_err() {
+                        tracing::info!(doc_id = %pong_doc_id, "Send timeout, closing connection");
+                        conn_cancel_ping.cancel();
+                        break;
+                    }
                 }
                 _ = ticker.tick() => {
                     let pong_overdue = last_pong_clone.read().expect("Failed to get read lock on last_pong").elapsed() > PONG_TIMEOUT;
                     if pong_overdue && last_ping_sent.is_some_and(|t| t.elapsed() < PONG_TIMEOUT) {
                         tracing::info!(doc_id = %pong_doc_id, "Pong timeout, closing connection");
                         pong_metrics.pong_timeouts.add(1, &[]);
-                        let _ = sink.send(Message::Close(None)).await;
+                        let _ = timeout(PONG_TIMEOUT, sink.send(Message::Close(None))).await;
                         conn_cancel_ping.cancel();
                         break;
                     }
-                    if sink.send(Message::Ping(vec![])).await.is_ok() {
+                    if let Ok(Ok(())) = timeout(PONG_TIMEOUT, sink.send(Message::Ping(vec![]))).await {
                         last_ping_sent = Some(tokio::time::Instant::now());
                     } else {
                         conn_cancel_ping.cancel();
@@ -1029,13 +1096,20 @@ async fn handle_socket(
                 }
             }
         }
+    };
+    // A send to a client that does not read never returns, so the cancel has to stop it.
+    let writer_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = writer => {}
+            _ = conn_cancel_writer.cancelled() => {}
+        }
     });
 
     // Periodically re-checks with the Xyne backend that this connection's
     // user still has access, so a mid-session permission revocation closes
     // the connection instead of leaving it open until the client reconnects.
     // Only runs when the ticket carried a userId.
-    if let Some(user_id) = user_id {
+    if let Some(user_id) = user_id.clone() {
         let server_state_poll = server_state.clone();
         let doc_id_poll = doc_id.clone();
         let conn_cancel_poll = conn_cancel.clone();
@@ -1064,11 +1138,40 @@ async fn handle_socket(
         });
     }
 
-    let connection = DocConnection::new(awareness, authorization, move |bytes| {
-        if let Err(e) = send.try_send(bytes.to_vec()) {
-            tracing::warn!(?e, "Error sending message");
-        }
+    let conn_cancel_send = conn_cancel.clone();
+    let send_doc_id = doc_id.clone();
+    let max_queued_bytes = [
+        server_state.max_queued_bytes,
+        server_state.max_queued_bytes_per_user,
+    ];
+    let user_queued_bytes = user_id.as_ref().map(|user_id| {
+        let counter = server_state.user_queued_bytes.entry(user_id.clone());
+        counter.or_default().clone()
     });
+    let queued_bytes = [Arc::default(), user_queued_bytes.unwrap_or_default()];
+    let connection = DocConnection::new(awareness, authorization, move |bytes| {
+        if conn_cancel_send.is_cancelled() {
+            return;
+        }
+        let mut max_queued_bytes = max_queued_bytes;
+        if bytes.len() <= SMALL_MESSAGE_BYTES {
+            max_queued_bytes[0] = usize::MAX;
+        }
+        // Checked before the add, so that one message above the limit can still be sent.
+        let mut limits = queued_bytes.iter().zip(max_queued_bytes);
+        if limits.all(|(counter, max)| counter.load(Ordering::Relaxed) <= max) {
+            for counter in &queued_bytes {
+                counter.fetch_add(bytes.len(), Ordering::Relaxed);
+            }
+            let queued = QueuedBytes(bytes.len(), queued_bytes.clone());
+            if send.try_send((bytes.to_vec(), queued)).is_ok() {
+                return;
+            }
+        }
+        tracing::warn!(doc_id = %send_doc_id, "Client does not read its messages, closing connection");
+        conn_cancel_send.cancel();
+    })
+    .with_user_id(user_id.clone());
 
     loop {
         tokio::select! {
@@ -1115,6 +1218,16 @@ async fn handle_socket(
 
     server_state.conns.remove(&conn_id);
     metrics.active_connections.add(-1, &[]);
+
+    if let Some(user_id) = user_id {
+        // The callback and the writer share the counter, so both have to end first.
+        drop(connection);
+        conn_cancel.cancel();
+        let _ = writer_task.await;
+        server_state
+            .user_queued_bytes
+            .remove_if(&user_id, |_, counter| Arc::strong_count(counter) == 1);
+    }
 }
 
 async fn check_store(State(server_state): State<Arc<Server>>) -> Result<Json<Value>, AppError> {
@@ -1374,6 +1487,7 @@ fn get_authorization_from_plane_header(headers: HeaderMap) -> Result<Authorizati
 mod test {
     use super::*;
     use crate::service_auth::test::{backend_assertion, key_pair};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
     use y_sweet_core::api_types::Authorization;
 
     /// The backend's key pair in these tests.
@@ -1726,6 +1840,13 @@ mod test {
 
     /// A y-sweet with auth and a backend that allows every validate call.
     async fn served() -> (Arc<Server>, String, String) {
+        served_with_limits(DEFAULT_MAX_QUEUED_BYTES, DEFAULT_MAX_QUEUED_BYTES_PER_USER).await
+    }
+
+    async fn served_with_limits(
+        per_connection: usize,
+        per_user: usize,
+    ) -> (Arc<Server>, String, String) {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_url = format!("http://{}", backend.local_addr().unwrap());
         let app = axum::Router::new().route(
@@ -1750,7 +1871,8 @@ mod test {
         )
         .await
         .unwrap()
-        .with_service_auth(backend_verifier(), None);
+        .with_service_auth(backend_verifier(), None)
+        .with_queue_limits(per_connection, per_user);
         let doc_id = server.create_doc().await.unwrap();
         let server = Arc::new(server);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1789,6 +1911,288 @@ mod test {
         .await;
         assert!(matches!(res, Err(AppError(StatusCode::UNAUTHORIZED, _))));
         assert!(!closes(&mut kept, true).await);
+    }
+
+    #[tokio::test]
+    async fn test_client_close_cancels_the_connection_token() {
+        let (server, doc_id, url) = served().await;
+        let ticket = server_ticket(&server, &doc_id, None).await;
+        let mut ws = connect(&format!("{url}?token={ticket}")).await.unwrap();
+        assert!(next_binary(&mut ws).await.is_some());
+        let token = server.conns.iter().next().unwrap().2.clone();
+        assert!(!token.is_cancelled());
+
+        ws.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .unwrap();
+    }
+
+    fn fill_doc(server: &Server, doc_id: &str, len: usize) {
+        use yrs::{Doc, ReadTxn, StateVector, Text, Transact};
+
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("t");
+        text.insert(&mut doc.transact_mut(), 0, &"x".repeat(len));
+        let update = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let doc = server.docs.get(doc_id).unwrap();
+        doc.apply_update(&update).unwrap();
+    }
+
+    /// A client of `user_id`, and the token of its connection.
+    async fn connect_as(
+        server: &Arc<Server>,
+        doc_id: &str,
+        url: &str,
+        user_id: &str,
+    ) -> (Client, CancellationToken) {
+        let ticket = server
+            .issue_ticket(doc_id, user_id.to_string(), Authorization::Full, None)
+            .await
+            .unwrap();
+        let mut ws = connect(&format!("{url}?token={ticket}")).await.unwrap();
+        assert!(next_binary(&mut ws).await.is_some());
+        let newest = server.conns.iter().max_by_key(|conn| *conn.key());
+        let token = newest.unwrap().2.clone();
+        assert!(!token.is_cancelled());
+        (ws, token)
+    }
+
+    #[tokio::test]
+    async fn test_awareness_entry_belongs_to_the_ticket_user() {
+        use y_sweet_core::sync::Message;
+        use yrs::{updates::encoder::Encode, Doc};
+
+        let (server, doc_id, url) = served().await;
+        let (mut ws, _) = connect_as(&server, &doc_id, &url, "u1").await;
+        for (client_id, user_id) in [(1, "u2"), (2, "u1")] {
+            let mut client = Awareness::new(Doc::with_client_id(client_id));
+            client.set_local_state(json!({ "user": { "id": user_id } }).to_string());
+            let entry = Message::Awareness(client.update().unwrap()).encode_v1();
+            ws.send(WsMessage::Binary(entry)).await.unwrap();
+        }
+
+        let awareness = server.docs.get(&doc_id).unwrap().awareness();
+        while !awareness.read().unwrap().clients().contains_key(&2) {
+            next_binary(&mut ws).await.unwrap();
+        }
+        assert_eq!(awareness.read().unwrap().clients().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_connection_ends_normally_after_a_panic_in_yrs() {
+        let (server, doc_id, url) = served().await;
+        let (mut ws, token) = connect_as(&server, &doc_id, &url, "u1").await;
+        // yrs inserts the text item 8:0, and panics on the next item, which has 8:0 as its parent.
+        let update = [1, 2, 8, 0, 4, 1, 1, b't', 1, b'y', 4, 0, 8, 0, 1, b'x', 0];
+        let msg = [&[0, 2, update.len() as u8], &update[..]].concat();
+        ws.send(WsMessage::Binary(msg)).await.unwrap();
+        assert_full_reply(&mut ws, 0).await;
+        assert!(!token.is_cancelled());
+
+        ws.close(None).await.unwrap();
+        let closed = async {
+            while !server.conns.is_empty() || !server.user_queued_bytes.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .unwrap();
+    }
+
+    async fn request_without_reading(ws: &mut Client, requests: usize) {
+        for _ in 0..requests {
+            let request = WsMessage::Binary(SYNC_STEP_1_EMPTY.to_vec());
+            // Fails once the server closes the socket.
+            if ws.send(request).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn assert_full_reply(ws: &mut Client, doc_len: usize) {
+        ws.send(WsMessage::Binary(SYNC_STEP_1_EMPTY.to_vec()))
+            .await
+            .unwrap();
+        let reply = loop {
+            let frame = next_binary(ws).await.unwrap();
+            if frame[..2] == [0, 1] {
+                break frame;
+            }
+        };
+        assert!(reply.len() > doc_len);
+    }
+
+    async fn assert_unread_replies_close(doc_len: usize, requests: usize) {
+        let (server, doc_id, url) = served().await;
+        fill_doc(&server, &doc_id, doc_len);
+        let (mut ws, token) = connect_as(&server, &doc_id, &url, "u1").await;
+        request_without_reading(&mut ws, requests).await;
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_too_many_unread_bytes_close_the_socket() {
+        // Fewer requests than the channel has slots, and less than DEFAULT_MAX_QUEUED_BYTES_PER_USER.
+        assert_unread_replies_close(1 << 20, 120).await;
+    }
+
+    #[tokio::test]
+    async fn test_too_many_unread_messages_close_the_socket() {
+        // All replies together stay below DEFAULT_MAX_QUEUED_BYTES.
+        assert_unread_replies_close(1 << 10, 15_000).await;
+    }
+
+    /// Asks for a doc of 8 MiB and then sends a status, before it reads a reply.
+    async fn open_large_doc(per_connection: usize, per_user: usize) -> (Client, CancellationToken) {
+        let (server, doc_id, url) = served_with_limits(per_connection, per_user).await;
+        fill_doc(&server, &doc_id, 8 << 20);
+        let (mut ws, token) = connect_as(&server, &doc_id, &url, "u1").await;
+        for request in [&SYNC_STEP_1_EMPTY[..], &[102, 1, 0]] {
+            ws.send(WsMessage::Binary(request.to_vec())).await.unwrap();
+        }
+        (ws, token)
+    }
+
+    #[tokio::test]
+    async fn test_doc_larger_than_the_connection_limit_opens() {
+        let (mut ws, token) = open_large_doc(1 << 20, DEFAULT_MAX_QUEUED_BYTES_PER_USER).await;
+        // Time for the status to arrive while the doc still waits.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut replies = Vec::new();
+        while replies.len() < 2 {
+            let frame = next_binary(&mut ws).await.expect("the socket closed");
+            if frame[0] != 1 {
+                replies.push((frame[0], frame.len() > 8 << 20));
+            }
+        }
+        assert_eq!(replies, [(0, true), (102, false)]);
+        assert!(!token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_small_message_counts_for_the_user_limit() {
+        let (_ws, token) = open_large_doc(DEFAULT_MAX_QUEUED_BYTES, 1 << 20).await;
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .unwrap();
+    }
+
+    /// A client that has not read its doc of 8 MiB yet. The time is paused.
+    async fn unread_large_doc() -> (Client, CancellationToken) {
+        let (server, doc_id, url) = served().await;
+        fill_doc(&server, &doc_id, 8 << 20);
+        let (mut ws, token) = connect_as(&server, &doc_id, &url, "u1").await;
+        request_without_reading(&mut ws, 1).await;
+        let queued = server.user_queued_bytes.get("u1").unwrap().clone();
+        while queued.load(Ordering::Relaxed) < 8 << 20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::pause();
+        (ws, token)
+    }
+
+    #[tokio::test]
+    async fn test_client_that_never_reads_is_closed() {
+        let (_ws, token) = unread_large_doc().await;
+        timeout(Duration::from_secs(600), token.cancelled())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_slow_client_has_time_for_a_large_message() {
+        let (mut ws, token) = unread_large_doc().await;
+        tokio::time::sleep(PONG_TIMEOUT * 2).await;
+        tokio::time::resume();
+        assert_full_reply(&mut ws, 8 << 20).await;
+        assert_full_reply(&mut ws, 8 << 20).await;
+        assert!(!token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_client_that_reads_stays_connected() {
+        let (server, doc_id, url) = served().await;
+        fill_doc(&server, &doc_id, 1 << 20);
+        let (mut ws, token) = connect_as(&server, &doc_id, &url, "u1").await;
+        // All replies together pass DEFAULT_MAX_QUEUED_BYTES.
+        for _ in 0..70 {
+            assert_full_reply(&mut ws, 1 << 20).await;
+        }
+        assert!(!token.is_cancelled());
+    }
+
+    // The replies of one connection of `unread_connections` stay below this.
+    const TEST_USER_LIMIT: usize = 24 << 20;
+
+    /// Connections of "u1" to a document of 1 MiB. Each one leaves 20 replies unread.
+    async fn unread_connections(
+        server: &Arc<Server>,
+        doc_id: &str,
+        url: &str,
+    ) -> Vec<(Client, CancellationToken)> {
+        let mut conns = Vec::new();
+        for _ in 0..5 {
+            conns.push(connect_as(server, doc_id, url, "u1").await);
+        }
+        for (ws, _) in &mut conns {
+            request_without_reading(ws, 20).await;
+        }
+        let closed = conns.iter().map(|(_, token)| Box::pin(token.cancelled()));
+        tokio::time::timeout(Duration::from_secs(5), futures::future::select_all(closed))
+            .await
+            .expect("no connection closed");
+        conns
+    }
+
+    #[tokio::test]
+    async fn test_unread_bytes_of_one_user_count_together() {
+        let (server, doc_id, url) =
+            served_with_limits(DEFAULT_MAX_QUEUED_BYTES, TEST_USER_LIMIT).await;
+        fill_doc(&server, &doc_id, 1 << 20);
+        let (mut other, other_token) = connect_as(&server, &doc_id, &url, "u2").await;
+
+        let conns = unread_connections(&server, &doc_id, &url).await;
+        assert!(conns.iter().any(|(_, token)| !token.is_cancelled()));
+        assert_full_reply(&mut other, 1 << 20).await;
+        assert!(!other_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_closed_connections_give_their_unread_bytes_back() {
+        async fn wait_for(server: &Server, bytes: Option<usize>) {
+            let queued = || {
+                let counter = server.user_queued_bytes.get("u1");
+                counter.map(|n| n.load(Ordering::Relaxed))
+            };
+            let wait = async {
+                while queued() != bytes {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let done = tokio::time::timeout(Duration::from_secs(5), wait).await;
+            assert!(done.is_ok(), "{:?} instead of {bytes:?}", queued());
+        }
+
+        let (server, doc_id, url) =
+            served_with_limits(DEFAULT_MAX_QUEUED_BYTES, TEST_USER_LIMIT).await;
+        fill_doc(&server, &doc_id, 1 << 20);
+        // Keeps the user's counter in use while the others close.
+        let idle = connect_as(&server, &doc_id, &url, "u1").await;
+
+        drop(unread_connections(&server, &doc_id, &url).await);
+        wait_for(&server, Some(0)).await;
+        let (mut ws, token) = connect_as(&server, &doc_id, &url, "u1").await;
+        assert_full_reply(&mut ws, 1 << 20).await;
+        assert!(!token.is_cancelled());
+
+        drop((idle, ws));
+        wait_for(&server, None).await;
     }
 
     #[tokio::test]
@@ -2155,9 +2559,12 @@ mod test {
         assert!(matches!(res, Err(AppError(StatusCode::UNAUTHORIZED, _))));
     }
 
+    /// Each error sent here fails one `get`. The others wait until the sender is dropped.
+    type Gate = Arc<tokio::sync::Mutex<UnboundedReceiver<StoreError>>>;
+
     /// Records the key calls a doc gets, in order.
     #[derive(Clone, Default)]
-    struct KeyLog(Arc<std::sync::Mutex<Vec<String>>>);
+    struct KeyLog(Arc<std::sync::Mutex<Vec<String>>>, Option<Gate>);
 
     impl KeyLog {
         fn events(&self) -> Vec<String> {
@@ -2175,6 +2582,11 @@ mod test {
         }
         async fn get(&self, key: &str) -> y_sweet_core::store::Result<Option<Vec<u8>>> {
             self.log(format!("get {key}"));
+            if let Some(gate) = &self.1 {
+                if let Some(e) = gate.lock().await.recv().await {
+                    return Err(e);
+                }
+            }
             Ok(None)
         }
         async fn set(&self, _key: &str, _value: Vec<u8>) -> y_sweet_core::store::Result<()> {
@@ -2318,5 +2730,75 @@ mod test {
         }
         assert!(!server.docs.contains_key("d1"));
         assert_eq!(log.events().last().unwrap(), "release d1");
+    }
+
+    async fn gated_server() -> (Arc<Server>, KeyLog, UnboundedSender<StoreError>) {
+        let (mut server, mut log) = key_log_server(Duration::from_secs(60)).await;
+        let (sender, gate) = unbounded_channel();
+        log.1 = Some(Arc::new(tokio::sync::Mutex::new(gate)));
+        let store: Box<dyn Store> = Box::new(log.clone());
+        Arc::get_mut(&mut server).unwrap().store = Some(Arc::new(store));
+        (server, log, sender)
+    }
+
+    async fn open_d1(server: &Server) -> Result<Arc<RwLock<Awareness>>> {
+        Ok(server.get_or_create_doc("d1").await?.awareness())
+    }
+
+    #[tokio::test]
+    async fn test_overlapping_opens_load_a_doc_once() {
+        let (server, log, gate) = gated_server().await;
+        let mut first = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert_eq!(log.events(), ["get d1/data.ysweet"]);
+        let mut others = futures::future::join_all((0..5).map(|_| open_d1(&server)));
+        assert!(futures::poll!(&mut others).is_pending());
+
+        drop(gate);
+        let (first, others) = tokio::join!(first, others);
+        let first = first.unwrap();
+        assert_eq!(log.events(), ["get d1/data.ysweet"]);
+        for other in others {
+            assert!(Arc::ptr_eq(&first, &other.unwrap()));
+        }
+        assert!(server.loading.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_open_does_not_leave_its_lock() {
+        let (server, log, _gate) = gated_server().await;
+        let mut first = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut second).is_pending());
+
+        // The second open still waits for the lock, so a third one has to share it.
+        drop(first);
+        let mut third = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(log.events().len(), 2);
+
+        drop((second, third));
+        assert!(server.loading.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_waiting_open_loads_the_doc_after_a_failed_load() {
+        let (server, log, gate) = gated_server().await;
+        let mut first = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(open_d1(&server));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(log.events().len(), 1);
+
+        gate.send(StoreError::ConnectionError("down".into()))
+            .unwrap();
+        drop(gate);
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.is_err());
+        assert!(second.is_ok());
+        assert_eq!(log.events().len(), 2);
+        assert!(server.loading.is_empty());
     }
 }

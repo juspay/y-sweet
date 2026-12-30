@@ -99,6 +99,22 @@ enum ServSubcommand {
         #[clap(long, default_value = "500", env = "Y_SWEET_VALIDATE_RETRY_DELAY_MS")]
         validate_retry_delay_ms: u64,
 
+        /// Close a connection when more bytes than this wait for its client.
+        #[clap(
+            long,
+            default_value_t = y_sweet::server::DEFAULT_MAX_QUEUED_BYTES,
+            env = "Y_SWEET_MAX_QUEUED_BYTES"
+        )]
+        max_queued_bytes: usize,
+
+        /// The same limit for all connections of one user together.
+        #[clap(
+            long,
+            default_value_t = y_sweet::server::DEFAULT_MAX_QUEUED_BYTES_PER_USER,
+            env = "Y_SWEET_MAX_QUEUED_BYTES_PER_USER"
+        )]
+        max_queued_bytes_per_user: usize,
+
         #[clap(long, env = "Y_SWEET_URL_PREFIX")]
         url_prefix: Option<Url>,
 
@@ -315,6 +331,8 @@ async fn main() -> Result<()> {
             validate_poll_seconds,
             validate_retry_attempts,
             validate_retry_delay_ms,
+            max_queued_bytes,
+            max_queued_bytes_per_user,
             url_prefix,
             path_prefix,
             prod,
@@ -408,7 +426,8 @@ async fn main() -> Result<()> {
                 std::time::Duration::from_millis(*validate_retry_delay_ms),
             )
             .await?
-            .with_service_auth(backend_verifier, signer);
+            .with_service_auth(backend_verifier, signer)
+            .with_queue_limits(*max_queued_bytes, *max_queued_bytes_per_user);
 
             let prod = *prod;
             let handle = tokio::spawn(async move {

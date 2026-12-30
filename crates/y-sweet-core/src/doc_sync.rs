@@ -1,7 +1,12 @@
-use crate::{doc_connection::DOC_NAME, store::Store, sync::awareness::Awareness, sync_kv::SyncKv};
+use crate::{
+    doc_connection::DOC_NAME,
+    store::Store,
+    sync::{awareness::Awareness, update_decoder::decode_update},
+    sync_kv::SyncKv,
+};
 use anyhow::{anyhow, Context, Result};
 use std::sync::{Arc, RwLock};
-use yrs::{updates::decoder::Decode, ReadTxn, StateVector, Subscription, Transact, Update};
+use yrs::{ReadTxn, StateVector, Subscription, Transact};
 use yrs_kvstore::DocOps;
 
 pub struct DocWithSyncKv {
@@ -34,32 +39,36 @@ impl DocWithSyncKv {
             .context("Failed to create SyncKv")?;
 
         let sync_kv = Arc::new(sync_kv);
-        let doc = yrs::Doc::with_options(yrs::Options {
+        let options = yrs::Options {
             skip_gc,
             ..yrs::Options::default()
-        });
+        };
+        let load_doc = {
+            let sync_kv = sync_kv.clone();
+            move || {
+                let doc = yrs::Doc::with_options(options.clone());
+                sync_kv
+                    .load_doc(DOC_NAME, &mut doc.transact_mut())
+                    .map_err(|_| anyhow!("Failed to load doc"))?;
+                Ok(doc)
+            }
+        };
 
-        {
-            let mut txn = doc.transact_mut();
-            sync_kv
-                .load_doc(DOC_NAME, &mut txn)
-                .map_err(|_| anyhow!("Failed to load doc"))?;
-        }
+        let mut awareness = Awareness::new(load_doc()?);
+        awareness.load_doc = Some(Box::new(load_doc));
 
         let subscription = {
             let sync_kv = sync_kv.clone();
-            doc.observe_update_v1(move |_, event| {
-                sync_kv.push_update(DOC_NAME, &event.update).unwrap();
+            awareness.on_doc_update(Arc::new(move |update| {
+                sync_kv.push_update(DOC_NAME, update).unwrap();
                 sync_kv
                     .flush_doc_with(DOC_NAME, Default::default())
                     .unwrap();
-            })
-            .map_err(|_| anyhow!("Failed to subscribe to updates"))?
+            }))
         };
 
-        let awareness = Arc::new(RwLock::new(Awareness::new(doc)));
         Ok(Self {
-            awareness,
+            awareness: Arc::new(RwLock::new(awareness)),
             sync_kv,
             subscription,
         })
@@ -75,15 +84,10 @@ impl DocWithSyncKv {
     }
 
     pub fn apply_update(&self, update: &[u8]) -> Result<()> {
-        let awareness_guard = self.awareness.write().unwrap();
-        let doc = &awareness_guard.doc;
+        let mut awareness_guard = self.awareness.write().unwrap();
 
-        let update: Update =
-            Update::decode_v1(update).map_err(|_| anyhow!("Failed to decode update"))?;
+        let update = decode_update(update).map_err(|_| anyhow!("Failed to decode update"))?;
 
-        let mut txn = doc.transact_mut();
-        txn.apply_update(update);
-
-        Ok(())
+        Ok(awareness_guard.apply_doc_update(update)?)
     }
 }
